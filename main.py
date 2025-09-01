@@ -28,6 +28,7 @@ from core.loader import load_broker, load_strategy
 from core.types import OrderRequest, Candle
 from core.execution_guard import ExecutionGuard
 from utils.symbol_fetcher import get_symbols
+from utils.trade_logger import TradeLogger
 
 
 def parse_cli_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -129,6 +130,7 @@ def main() -> None:
 
     try:
         guard = ExecutionGuard()
+        trade_logger = TradeLogger()
         for sym in symbols:
             try:
                 # Resolve symbol (token) if required by broker; simulated returns symbol
@@ -158,6 +160,17 @@ def main() -> None:
                             resp = broker.place_order(order_req, simulate=True)
                             guard.record(signal, sym, bar_ts)
                             log.info("Simulated order placed: %s", resp)
+                            # Log trade to CSV
+                            trade_logger.log(
+                                resp,
+                                extra_fields={
+                                    "strategy": strategy.name,
+                                    "signal_context": {
+                                        "last_close": candles[-1].close,
+                                        "interval": interval,
+                                    },
+                                },
+                            )
                         except Exception as order_exc:
                             log.error("Order placement failed for %s: %s", sym, order_exc, exc_info=True)
                     else:
