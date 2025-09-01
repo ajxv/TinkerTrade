@@ -1,43 +1,134 @@
-"""Configuration loading for TinkerTrade (scaffold).
+"""Application configuration management.
 
-Provides a Settings dataclass with environment-driven defaults. Later steps will
-extend validation, dynamic strategy parameter parsing, and precedence handling
-with CLI overrides (CLI > ENV > Defaults).
+The :class:`Settings` dataclass centralizes environment-driven configuration.
+It loads values from the process environment (optionally from a ``.env`` file
+if present) and provides a ``validate`` method enforcing basic invariants.
+
+CLI argument parsing (later phase) will override these values with precedence:
+``CLI > ENV > defaults``.
+
+Key Fields (current focus):
+ - broker_name: Selected broker (default ``angelone`` per spec request)
+ - strategy_name: Selected strategy module (default ``macd``)
+ - simulation: Boolean flag; must be true unless explicitly running live
+ - symbols_source: Source for symbol universe (``nifty50`` / ``broker`` / ``custom``)
+ - candle_interval: Generic string like ``5m`` / ``15m`` / ``1h``
+ - candle_limit: Number of candles to fetch; must be > 50 (validation rule)
+ - order_quantity: Default order size (>=1)
+ - timezone: IANA timezone string (default ``Asia/Kolkata``)
+ - Angel One credential placeholders (not validated unless live mode later)
+
+Additional fields retained (log_level, log_format) to support existing
+logging initialization. Future expansions will parse strategy parameter
+strings into structured dictionaries.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
+from typing import Any, Dict
+
+try:  # Best-effort .env loading; silently continue if unavailable.
+    from dotenv import load_dotenv  # type: ignore
+except Exception:  # pragma: no cover
+    load_dotenv = None  # type: ignore
+
+if load_dotenv:  # pragma: no cover - trivial pass-through
+    load_dotenv()
+
+
+def _parse_bool(value: str | None, default: bool) -> bool:
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+def _parse_int(value: str | None, default: int) -> int:
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        return default
 
 
 @dataclass(frozen=True)
 class Settings:
-    """Application settings derived from environment variables.
+    """Environment-backed application settings with validation.
 
-    This is a minimal placeholder; future iterations will incorporate
-    parsing of strategy params, validation, and live-trading safeguards.
+    Use :func:`get_settings` to obtain a cached, validated instance.
     """
 
-    broker: str = os.getenv("BROKER", "simulated")
-    strategy: str = os.getenv("STRATEGY", "macd")
-    simulation: bool = os.getenv("SIMULATION", "true").lower() == "true"
+    # Core selection
+    broker_name: str = os.getenv("BROKER", "angelone")
+    strategy_name: str = os.getenv("STRATEGY", "macd")
+
+    # Execution / mode
+    simulation: bool = _parse_bool(os.getenv("SIMULATION"), True)
+
+    # Market data / symbols
     symbols_source: str = os.getenv("SYMBOLS_SOURCE", "nifty50")
     candle_interval: str = os.getenv("CANDLE_INTERVAL", "5m")
-    candle_limit: int = int(os.getenv("CANDLE_LIMIT", "150"))
-    order_quantity: int = int(os.getenv("ORDER_QUANTITY", "1"))
+    candle_limit: int = _parse_int(os.getenv("CANDLE_LIMIT"), 150)
+    order_quantity: int = _parse_int(os.getenv("ORDER_QUANTITY"), 1)
+    timezone: str = os.getenv("TIMEZONE", "Asia/Kolkata")
+
+    # Strategy params raw (future parsing)
     strategy_params_raw: str = os.getenv("STRATEGY_PARAMS", "")
+
+    # Logging
     log_level: str = os.getenv("LOG_LEVEL", "INFO")
-    log_format: str = os.getenv("LOG_FORMAT", "text")  # or 'json'
+    log_format: str = os.getenv("LOG_FORMAT", "text")
+
+    # Angel One credential placeholders
+    angelone_api_key: str | None = os.getenv("ANGELONE_API_KEY")
+    angelone_client_id: str | None = os.getenv("ANGELONE_CLIENT_ID")
+    angelone_client_secret: str | None = os.getenv("ANGELONE_CLIENT_SECRET")
+    angelone_pin: str | None = os.getenv("ANGELONE_PIN")
+
+    def validate(self) -> "Settings":
+        """Validate constraints; raise ``ValueError`` if invalid.
+
+        Returns self (or a potentially normalized clone in future) for chaining.
+        """
+        errors: list[str] = []
+        if self.candle_limit <= 50:
+            errors.append("candle_limit must be > 50 (got %s)" % self.candle_limit)
+        if self.order_quantity < 1:
+            errors.append("order_quantity must be >= 1 (got %s)" % self.order_quantity)
+        if not self.candle_interval or not any(self.candle_interval.endswith(suf) for suf in ("m", "h", "d")):
+            errors.append("candle_interval should end with one of ['m','h','d'] (got %r)" % self.candle_interval)
+        if errors:
+            raise ValueError("Settings validation failed: " + "; ".join(errors))
+        return self
+
+    def to_dict(self) -> Dict[str, Any]:  # Convenience for logging/debugging
+        return {
+            "broker_name": self.broker_name,
+            "strategy_name": self.strategy_name,
+            "simulation": self.simulation,
+            "symbols_source": self.symbols_source,
+            "candle_interval": self.candle_interval,
+            "candle_limit": self.candle_limit,
+            "order_quantity": self.order_quantity,
+            "timezone": self.timezone,
+            "log_level": self.log_level,
+            "log_format": self.log_format,
+        }
 
 
 _cached_settings: Settings | None = None
 
 
 def get_settings() -> Settings:
-    """Return cached settings instance (simple singleton pattern)."""
+    """Return a cached, validated :class:`Settings` instance.
+
+    The first invocation constructs and validates; subsequent calls reuse the
+    same object to avoid repeated environment parsing.
+    """
     global _cached_settings
     if _cached_settings is None:
-        _cached_settings = Settings()
+        _cached_settings = Settings().validate()
     return _cached_settings
 
 

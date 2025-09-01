@@ -59,3 +59,40 @@ Future Features (Planned)
 Disclaimer
 ----------
 This codebase is pre-release and not suitable for live trading. No warranties.
+
+Environment Variables
+---------------------
+| Variable | Purpose | Default |
+|----------|---------|---------|
+| BROKER | Selected broker module | angelone |
+| STRATEGY | Selected strategy module | macd |
+| SIMULATION | 'true' / 'false' for simulation mode | true |
+| SYMBOLS_SOURCE | nifty50 / broker / custom | nifty50 |
+| CANDLE_INTERVAL | Candle timeframe (e.g. 5m) | 5m |
+| CANDLE_LIMIT | Number of candles to fetch (>50) | 150 |
+| ORDER_QUANTITY | Default order size | 1 |
+| TIMEZONE | IANA timezone | Asia/Kolkata |
+| STRATEGY_PARAMS | Comma list of k=v pairs (future parsing) | (empty) |
+| LOG_LEVEL | Logging verbosity | INFO |
+| LOG_FORMAT | text or json | text |
+| ANGELONE_API_KEY | Angel One API key | (None) |
+| ANGELONE_CLIENT_ID | Angel One client id | (None) |
+| ANGELONE_CLIENT_SECRET | Angel One client secret | (None) |
+| ANGELONE_PIN | Angel One PIN | (None) |
+
+Validation Rules
+----------------
+- CANDLE_LIMIT must be > 50.
+- ORDER_QUANTITY must be >= 1.
+- CANDLE_INTERVAL must end with m/h/d.
+
+Example `.env`:
+```env
+BROKER=angelone
+STRATEGY=macd
+SIMULATION=true
+CANDLE_INTERVAL=5m
+CANDLE_LIMIT=180
+ORDER_QUANTITY=2
+TIMEZONE=Asia/Kolkata
+```
