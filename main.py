@@ -93,13 +93,14 @@ def main() -> None:
     # Load components
     try:
         broker = load_broker(settings.broker_name)
-        strategy = load_strategy(settings.strategy_name)
+        strat_params = settings.parse_strategy_params()
+        strategy = load_strategy(settings.strategy_name, params=strat_params)
     except Exception as exc:  # Global init failure is critical
         log.critical("Failed to initialize components: %s", exc, exc_info=True)
         return
 
     log.info(
-        "Initialized broker=%s strategy=%s simulation=%s", broker.name(), strategy.name, settings.simulation
+        "Initialized broker=%s strategy=%s simulation=%s params=%s", broker.name(), strategy.name, settings.simulation, settings.parse_strategy_params()
     )
 
     # Authenticate broker

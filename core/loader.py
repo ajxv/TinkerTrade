@@ -76,7 +76,7 @@ def load_module_class(module_path: str, class_name_guess_list: Sequence[str]):
     )
 
 
-def load_strategy(strategy_name: str) -> Strategy:
+def load_strategy(strategy_name: str, params: dict | None = None) -> Strategy:
     """Instantiate and return a strategy by symbolic name.
 
     Parameters
@@ -116,6 +116,8 @@ def load_strategy(strategy_name: str) -> Strategy:
         raise TypeError(
             f"Loaded class '{cls.__name__}' from '{module_path}' is not a Strategy subclass."
         )
+    if params:
+        return cls(**params)  # type: ignore[return-value]
     return cls()  # type: ignore[return-value]
 
 

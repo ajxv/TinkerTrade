@@ -92,6 +92,20 @@ Adding a Strategy
 6. Expose tunable parameters via constructor; later these will map to parsed `STRATEGY_PARAMS`.
 7. Validate warmup requirements: if insufficient candles, return `hold`.
 
+Strategy Parameters
+-------------------
+You can pass simple key=value pairs via the `STRATEGY_PARAMS` environment variable (or future CLI flag). Example:
+```bash
+STRATEGY_PARAMS="fast=10,slow=21,signal=8,bullish_threshold=0.2" BROKER=simulated STRATEGY=macd python main.py
+```
+Parsing Rules:
+- Comma-separated `key=value` pairs.
+- Whitespace trimmed.
+- Value coercion order: int -> float -> bool (true/false) -> string.
+- Malformed segments (without `=`) are ignored.
+- Duplicate keys: last wins.
+These parameters are passed as `**kwargs` into the `<Name>Strategy` constructor.
+
 Simulation Mode
 ---------------
 Default mode (`SIMULATION=true`) prevents real order placement. The orchestrator checks for signals and issues `broker.place_order(..., simulate=True)` so strategies can be vetted safely. Real/live execution will:

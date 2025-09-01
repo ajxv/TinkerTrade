@@ -27,6 +27,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import os
 from typing import Any, Dict
+import logging
 
 try:  # Best-effort .env loading; silently continue if unavailable.
     from dotenv import load_dotenv  # type: ignore
@@ -118,6 +119,49 @@ class Settings:
             "log_level": self.log_level,
             "log_format": self.log_format,
         }
+
+    def parse_strategy_params(self) -> Dict[str, Any]:
+        """Parse raw strategy parameter string into a dictionary.
+
+        Expected format: "key=value,key2=value2" (commas separate pairs).
+        Whitespace around keys/values is stripped. Values are coerced in order:
+        int -> float -> bool ('true'/'false') -> original string.
+        Malformed pairs (missing '=') are skipped with a debug log.
+        Duplicate keys: last one wins (later appearance overrides).
+        """
+        raw = self.strategy_params_raw.strip()
+        if not raw:
+            return {}
+        params: Dict[str, Any] = {}
+        logger = logging.getLogger("tinkertrade.settings")
+        for part in raw.split(','):
+            if not part.strip():
+                continue
+            if '=' not in part:
+                logger.debug("Skipping malformed strategy param '%s' (expected key=value)", part)
+                continue
+            key, value = part.split('=', 1)
+            key = key.strip()
+            value = value.strip()
+            if not key:
+                logger.debug("Skipping param with empty key in segment '%s'", part)
+                continue
+            lower = value.lower()
+            # Bool
+            if lower in {"true", "false"}:
+                coerced: Any = (lower == "true")
+            else:
+                # Int / float cascade
+                coerced = value
+                try:
+                    coerced = int(value)
+                except ValueError:
+                    try:
+                        coerced = float(value)
+                    except ValueError:
+                        coerced = value  # leave as string
+            params[key] = coerced
+        return params
 
 
 _cached_settings: Settings | None = None
