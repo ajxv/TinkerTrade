@@ -72,6 +72,36 @@ Docs Index
 - Broker: see `docs/brokers/ANGELONE.md`
 - Strategy (MACD example): `docs/strategies/MACD.md`
 
+Continuous / Bot Mode
+---------------------
+Single pass is default. Add `--loop` to run continuously until a stop condition.
+
+Flags:
+- `--loop` enable continuous mode
+- `--sleep-seconds N` override derived sleep between iterations
+- `--max-iterations N` stop after N loops
+- `--max-trades N` stop after N buy/sell orders (sim or live)
+- `--market-close-cutoff HH:MM` stop starting new loops after local time (default 15:29)
+
+Examples:
+Simulation quick test (five loops):
+```bash
+python main.py --broker simulated --strategy macd --loop --sleep-seconds 15 --max-iterations 5
+```
+
+Simulation capped trades:
+```bash
+python main.py --broker simulated --strategy macd --loop --max-trades 2
+```
+
+Live intraday (Angel One) minimal risk:
+```bash
+python main.py --broker angelone --strategy macd --live --product MIS --loop --market-close-cutoff 15:25 --max-trades 3 --sleep-seconds 300
+```
+
+Graceful stop: Ctrl+C triggers shutdown after current iteration.
+
+
 Extending
 ---------
 Add a broker: implement `Broker` interface methods (`name`, `authenticate`, `get_symbols`, `fetch_candles`, `place_order`, etc.).

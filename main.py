@@ -1,26 +1,19 @@
-"""Main orchestrator for TinkerTrade (MVP pass).
+"""Main orchestrator (single-pass or continuous bot mode).
 
-Responsibilities implemented in this phase:
- - Configure logging & load settings
- - Dynamically load broker & strategy
- - Authenticate broker (stub for simulated / skeleton brokers)
- - Acquire symbol universe via symbol_fetcher
- - For each symbol: fetch candles, generate signal, optionally place simulated order
- - Handle per-symbol exceptions without aborting the entire run
- - Graceful broker shutdown
-
-Future enhancements (not yet implemented):
- - CLI argument parsing (to override settings)
- - Execution guard (duplicate signal suppression)
- - Trade CSV logging & richer order context
- - Backtesting & performance metrics
+Default: one pass over symbols then exit.
+With --loop: repeat passes until a stop condition (max iterations, max trades,
+market-close cutoff, signal, or manual interrupt) is met.
 """
 from __future__ import annotations
 
 import logging
 import argparse
+import time
+import signal
 from dataclasses import replace
 from typing import List, Optional
+from datetime import datetime, time as dt_time
+from zoneinfo import ZoneInfo
 
 from config import get_settings, Settings
 from logging_config import setup_logging
@@ -49,6 +42,12 @@ def parse_cli_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--limit", dest="candle_limit", type=int, help="Number of candles to fetch (must be >50)")
     parser.add_argument("--quantity", dest="order_quantity", type=int, help="Default order quantity")
     parser.add_argument("--product", dest="order_product", help="Order product type (e.g. CNC, MIS)")
+    # Continuous / bot mode flags
+    parser.add_argument("--loop", action="store_true", help="Run continuously (bot mode) until a stop condition")
+    parser.add_argument("--sleep-seconds", type=int, help="Override sleep between iterations (seconds)")
+    parser.add_argument("--max-iterations", type=int, help="Stop after N loop iterations")
+    parser.add_argument("--max-trades", type=int, help="Stop after placing N orders (buy/sell)")
+    parser.add_argument("--market-close-cutoff", type=str, default="15:15", help="HH:MM local cutoff (stop before close)")
     return parser.parse_args(argv)
 
 
@@ -80,11 +79,106 @@ def apply_cli_overrides(base: Settings, args: argparse.Namespace) -> Settings:
     return new_settings
 
 
-def main() -> None:
-    """Execute a single pass over the configured symbol universe.
+class RunState:
+    """Mutable counters tracking loop progress (exposed for tests)."""
+    __slots__ = ("iterations", "trades")
+    def __init__(self) -> None:
+        self.iterations = 0
+        self.trades = 0
 
-    In simulation mode, buy/sell signals trigger immediate simulated orders.
+
+STOP_EVENT_SET = False
+
+
+def _install_signal_handlers(logger: logging.Logger) -> None:
+    def _handler(sig, _frame):  # type: ignore
+        global STOP_EVENT_SET
+        if not STOP_EVENT_SET:
+            logger.info("Signal %s received; graceful shutdown after current iteration.", sig)
+        STOP_EVENT_SET = True
+    for s in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(s, _handler)  # type: ignore[arg-type]
+        except Exception:  # pragma: no cover
+            pass
+
+
+def _parse_cutoff(cutoff: str) -> Optional[dt_time]:
+    try:
+        hh, mm = cutoff.split(":")
+        return dt_time(int(hh), int(mm))
+    except Exception:  # pragma: no cover
+        return None
+
+
+def within_trading_window(cutoff: str, tz_name: str) -> bool:
+    t = _parse_cutoff(cutoff)
+    if not t:
+        return True
+    try:
+        now = datetime.now(ZoneInfo(tz_name))
+    except Exception:  # pragma: no cover
+        now = datetime.now()
+    limit = now.replace(hour=t.hour, minute=t.minute, second=0, microsecond=0)
+    return now <= limit
+
+
+def compute_sleep(interval: str, default: int = 60) -> int:
+    try:
+        if interval.endswith("m"):
+            return int(interval[:-1]) * 60
+        if interval.endswith("h"):
+            return int(interval[:-1]) * 3600
+        if interval.endswith("d"):
+            return 24 * 3600
+    except Exception:  # pragma: no cover
+        pass
+    return default
+
+
+def run_once(settings: Settings, broker, strategy, guard: ExecutionGuard, trade_logger: TradeLogger, symbols: List[str], log: logging.Logger, run_state: RunState) -> None:
+    """Process all symbols once (fetch -> signal -> optional order).
+
+    In simulation: places simulated market orders immediately on buy/sell signals
+    (guarded by ExecutionGuard). In live mode, the same path calls broker.place_order
+    with simulate=False (still MVP / minimal risk management).
     """
+    interval = settings.candle_interval
+    limit = settings.candle_limit
+    quantity = settings.order_quantity
+    product = getattr(settings, "order_product", "CNC")
+    for sym in symbols:
+        if STOP_EVENT_SET:
+            break
+        try:
+            resolved = broker.resolve_symbol(sym) or sym
+            candles = broker.fetch_candles(resolved, interval, limit)
+            if not candles or len(candles) < strategy.warmup_period + 1:
+                continue
+            if candles and not isinstance(candles[0], Candle):  # defensive
+                continue
+            signal_side = strategy.generate_signal(candles)
+            log.info("Symbol=%s signal=%s close=%.4f", sym, signal_side, candles[-1].close)
+            if signal_side in ("buy", "sell"):
+                bar_ts = candles[-1].timestamp
+                if guard.allow(signal_side, sym, bar_ts):
+                    order_req = OrderRequest(symbol=sym, side=signal_side, quantity=quantity, order_type="market", product=product)
+                    try:
+                        resp = broker.place_order(order_req, simulate=settings.simulation)
+                        guard.record(signal_side, sym, bar_ts)
+                        trade_logger.log(resp, extra_fields={"strategy": strategy.name, "signal_bar": bar_ts.isoformat()})
+                        run_state.trades += 1
+                    except Exception as order_exc:  # pragma: no cover - transient order failures
+                        log.error("Order placement failed for %s: %s", sym, order_exc, exc_info=True)
+        except Exception as sym_exc:  # pragma: no cover - per symbol isolation
+            log.warning("Error processing symbol %s: %s", sym, sym_exc, exc_info=True)
+
+
+LAST_RUN_STATE: Optional[RunState] = None  # test visibility
+
+
+def main() -> None:
+    """Entry point: single pass or looping bot mode depending on CLI flags."""
     log = logging.getLogger("tinkertrade.main")
     # Logging needs basic config early for argument parsing feedback.
     env_settings = get_settings()  # environment + defaults
@@ -132,64 +226,43 @@ def main() -> None:
 
     log.info("Processing %d symbols", len(symbols))
 
-    interval = settings.candle_interval
-    limit = settings.candle_limit
-    quantity = settings.order_quantity
-
+    guard = ExecutionGuard()
+    trade_logger = TradeLogger()
+    run_state = RunState()
+    loop_mode = getattr(args, "loop", False)
+    sleep_seconds = args.sleep_seconds or compute_sleep(settings.candle_interval)
+    max_iter = args.max_iterations
+    max_trades = args.max_trades
+    cutoff = args.market_close_cutoff
+    if loop_mode:
+        _install_signal_handlers(log)
+        log.info("Loop mode start: sleep=%ss max_iterations=%s max_trades=%s cutoff=%s", sleep_seconds, max_iter, max_trades, cutoff)
     try:
-        guard = ExecutionGuard()
-        trade_logger = TradeLogger()
-        for sym in symbols:
-            try:
-                # Resolve symbol (token) if required by broker; simulated returns symbol
-                resolved = broker.resolve_symbol(sym) or sym
-                candles = broker.fetch_candles(resolved, interval, limit)
-                if not candles or len(candles) < strategy.warmup_period + 1:
-                    log.debug(
-                        "Skipping %s: insufficient candles (%s < %s)",
-                        sym,
-                        len(candles) if candles else 0,
-                        strategy.warmup_period + 1,
-                    )
-                    continue
-                # Ensure type normalization (broker should already return Candle objects)
-                if candles and not isinstance(candles[0], Candle):  # defensive
-                    log.warning("Broker returned non-Candle objects for %s; skipping", sym)
-                    continue
-
-                signal = strategy.generate_signal(candles)
-                log.info("Symbol=%s signal=%s close=%.4f", sym, signal, candles[-1].close)
-
-                if signal in ("buy", "sell") and settings.simulation:
-                    bar_ts = candles[-1].timestamp
-                    if guard.allow(signal, sym, bar_ts):
-                        order_req = OrderRequest(symbol=sym, side=signal, quantity=quantity)
-                        try:
-                            resp = broker.place_order(order_req, simulate=True)
-                            guard.record(signal, sym, bar_ts)
-                            log.info("Simulated order placed: %s", resp)
-                            # Log trade to CSV
-                            trade_logger.log(
-                                resp,
-                                extra_fields={
-                                    "strategy": strategy.name,
-                                    "signal_context": {
-                                        "last_close": candles[-1].close,
-                                        "interval": interval,
-                                    },
-                                },
-                            )
-                        except Exception as order_exc:
-                            log.error("Order placement failed for %s: %s", sym, order_exc, exc_info=True)
-                    else:
-                        log.debug("ExecutionGuard blocked duplicate %s signal for %s", signal, sym)
-            except Exception as sym_exc:
-                log.warning("Error processing symbol %s: %s", sym, sym_exc, exc_info=True)
-                continue
+        while True:
+            if STOP_EVENT_SET:
+                log.info("Stop event set; exiting loop")
+                break
+            if not within_trading_window(cutoff, settings.timezone):
+                log.info("Cutoff %s reached; stopping new iterations", cutoff)
+                break
+            run_state.iterations += 1
+            run_once(settings, broker, strategy, guard, trade_logger, symbols, log, run_state)
+            # Stop conditions
+            if max_iter and run_state.iterations >= max_iter:
+                log.info("Max iterations %d reached", max_iter)
+                break
+            if max_trades and run_state.trades >= max_trades:
+                log.info("Max trades %d reached", max_trades)
+                break
+            if not loop_mode:
+                break
+            time.sleep(sleep_seconds)
     finally:
+        global LAST_RUN_STATE
+        LAST_RUN_STATE = run_state
         try:
             broker.shutdown()
-        except Exception as exc:
+        except Exception as exc:  # pragma: no cover
             log.error("Broker shutdown error: %s", exc, exc_info=True)
         else:
             log.info("Broker shutdown complete")

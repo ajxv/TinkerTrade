@@ -112,50 +112,52 @@ class AngelOneBroker(Broker):
             self._authenticated = True
             logger.info("AngelOne authentication skipped (simulation)")
             return
-        # Load / refresh credentials (env may change between test cases)
+        # Refresh credentials/env each call (tests mutate env vars)
         self.api_key = self.api_key or os.getenv("ANGELONE_API_KEY")
         self.client_id = self.client_id or os.getenv("ANGELONE_CLIENT_ID")
         self.client_secret = self.client_secret or os.getenv("ANGELONE_CLIENT_SECRET")
         self.pin = self.pin or os.getenv("ANGELONE_PIN")
         self.mpin = self.mpin or os.getenv("ANGELONE_MPIN")
-        self.totp_secret = os.getenv("ANGELONE_TOTP_SECRET")  # always re-read
+        self.totp_secret = os.getenv("ANGELONE_TOTP_SECRET")
         if not self._smartapi_available:
             raise AuthenticationError("SmartApi SDK not installed.")
         if not self.api_key or not self.client_id:
             raise AuthenticationError("Missing api_key/client_id")
-        # Optional TOTP generation
+        # TOTP (optional)
         otp_value: Optional[str] = None
         if self.totp_secret:
             if not pyotp:
                 raise AuthenticationError("pyotp not installed but ANGELONE_TOTP_SECRET provided")
             try:
                 otp_value = pyotp.TOTP(self.totp_secret).now()  # type: ignore
-                logger.debug("Generated TOTP (masked)")
-            except Exception as exc:  # pragma: no cover - rare
+            except Exception as exc:  # pragma: no cover
                 raise AuthenticationError(f"TOTP generation failed: {exc}")
-        # Create connection
+        # Connection init
         try:
             self._connection = self.smart_api_cls(api_key=self.api_key)  # type: ignore
         except Exception as exc:
             raise AuthenticationError(f"Connection init failed: {exc}")
-        # Attempt password path first if client_secret present
+        password_abandoned = False
         if self.client_secret:
             try:
                 self._login_with_password(otp_value)
                 logger.info("AngelOne authentication successful (%s)", "TOTP+password" if otp_value else "password")
                 return
             except AuthenticationError as exc:
-                if "AB7001" in str(exc) and self.mpin:
-                    logger.warning("Password login deprecated (AB7001). Falling back to MPIN.")
+                if "AB7001" in str(exc):
+                    password_abandoned = True
+                    if self.mpin:
+                        logger.warning("Password login deprecated (AB7001); attempting MPIN")
                 else:
+                    # Only rethrow if no MPIN fallback available
                     if not self.mpin:
                         raise
-        # MPIN path
-        if self.mpin:
+        # MPIN path if provided AND (password absent or deprecated)
+        if self.mpin and (password_abandoned or not self.client_secret):
             self._login_with_mpin(otp_value)
             logger.info("AngelOne authentication successful (%s)", "MPIN+TOTP" if otp_value else "MPIN")
             return
-        # PIN fallback (legacy) if available
+        # PIN fallback if present
         if self.pin:
             try:
                 self._login_with_password(otp_value if otp_value else self.pin)

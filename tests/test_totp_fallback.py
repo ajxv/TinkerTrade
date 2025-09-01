@@ -37,6 +37,7 @@ def test_totp_used(monkeypatch):
 def test_pin_fallback(monkeypatch):
     monkeypatch.delenv("ANGELONE_TOTP_SECRET", raising=False)
     monkeypatch.delenv("ANGELONE_CLIENT_SECRET", raising=False)  # force PIN path (no password creds)
+    monkeypatch.delenv("ANGELONE_MPIN", raising=False)  # ensure MPIN not set so PIN path used
     monkeypatch.setenv("ANGELONE_API_KEY", "k")
     monkeypatch.setenv("ANGELONE_CLIENT_ID", "cid")
     monkeypatch.setenv("ANGELONE_PIN", "2222")
