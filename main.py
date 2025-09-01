@@ -188,5 +188,10 @@ def main() -> None:
             log.info("Broker shutdown complete")
 
 
+def cli_entrypoint() -> None:  # pragma: no cover - console script wrapper
+    """Console script entrypoint (exposed as `tinkertrade`)."""
+    main()
+
+
 if __name__ == "__main__":  # pragma: no cover - manual run convenience
     main()
