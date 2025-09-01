@@ -90,6 +90,11 @@ def main() -> None:
     args = parse_cli_args()
     settings = apply_cli_overrides(env_settings, args)
 
+    if not settings.simulation:
+        logging.getLogger("tinkertrade.main").warning(
+            "*** LIVE MODE ENABLED *** Orders may execute against real broker endpoints. Ensure credentials and risk controls are configured."
+        )
+
     # Load components
     try:
         broker = load_broker(settings.broker_name)

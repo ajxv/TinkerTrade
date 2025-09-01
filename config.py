@@ -180,3 +180,11 @@ def get_settings() -> Settings:
 
 
 __all__ = ["Settings", "get_settings"]
+
+
+def _reset_settings_cache_for_tests() -> None:  # pragma: no cover - test utility
+    """Reset cached settings (used in tests to honor new env variables)."""
+    global _cached_settings
+    _cached_settings = None
+
+__all__.append('_reset_settings_cache_for_tests')
