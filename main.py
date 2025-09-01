@@ -26,6 +26,7 @@ from config import get_settings, Settings
 from logging_config import setup_logging
 from core.loader import load_broker, load_strategy
 from core.types import OrderRequest, Candle
+from core.execution_guard import ExecutionGuard
 from utils.symbol_fetcher import get_symbols
 
 
@@ -127,6 +128,7 @@ def main() -> None:
     quantity = settings.order_quantity
 
     try:
+        guard = ExecutionGuard()
         for sym in symbols:
             try:
                 # Resolve symbol (token) if required by broker; simulated returns symbol
@@ -149,12 +151,17 @@ def main() -> None:
                 log.info("Symbol=%s signal=%s close=%.4f", sym, signal, candles[-1].close)
 
                 if signal in ("buy", "sell") and settings.simulation:
-                    order_req = OrderRequest(symbol=sym, side=signal, quantity=quantity)
-                    try:
-                        resp = broker.place_order(order_req, simulate=True)
-                        log.info("Simulated order placed: %s", resp)
-                    except Exception as order_exc:
-                        log.error("Order placement failed for %s: %s", sym, order_exc, exc_info=True)
+                    bar_ts = candles[-1].timestamp
+                    if guard.allow(signal, sym, bar_ts):
+                        order_req = OrderRequest(symbol=sym, side=signal, quantity=quantity)
+                        try:
+                            resp = broker.place_order(order_req, simulate=True)
+                            guard.record(signal, sym, bar_ts)
+                            log.info("Simulated order placed: %s", resp)
+                        except Exception as order_exc:
+                            log.error("Order placement failed for %s: %s", sym, order_exc, exc_info=True)
+                    else:
+                        log.debug("ExecutionGuard blocked duplicate %s signal for %s", signal, sym)
             except Exception as sym_exc:
                 log.warning("Error processing symbol %s: %s", sym, sym_exc, exc_info=True)
                 continue
