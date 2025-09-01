@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import importlib
 from types import ModuleType
-from typing import Iterable, List, Sequence, Type
+from typing import Iterable, List, Sequence, Type, Any
 
 from .broker_interface import Broker
 from .strategy_interface import Strategy
@@ -55,11 +55,12 @@ def _generate_candidate_class_names(base: str, suffix: str) -> List[str]:
     ]
 
 
-def load_module_class(module_path: str, class_name_guess_list: Sequence[str]):
-    """Import module and return the first attribute matching any guess.
+def load_module_class(module_path: str, class_name_guess_list: Sequence[str]) -> Any:
+    """Import ``module_path`` and return the first attribute matching guesses.
 
-    Matching is case-insensitive. Raises ``ImportError`` if the module is not
-    found and ``AttributeError`` if none of the candidate class names exist.
+    Matching is case-insensitive. Raises ``ImportError`` if the module cannot
+    be imported and ``AttributeError`` if none of the candidate class names
+    exist within the imported module.
     """
     try:
         module: ModuleType = importlib.import_module(module_path)

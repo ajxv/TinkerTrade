@@ -56,7 +56,20 @@ class Backtester:
         strategy: Strategy,
         candles_by_symbol: Mapping[str, Sequence[Candle]],
     ) -> Dict[str, float | int]:
-        """Execute the strategy over provided candles per symbol and summarize signals."""
+        """Execute strategy over candles grouped by symbol and summarize signal distribution.
+
+        Parameters
+        ----------
+        strategy : Strategy
+            Strategy instance (already configured with parameters if any).
+        candles_by_symbol : Mapping[str, Sequence[Candle]]
+            Mapping from symbol -> ordered candle sequence.
+
+        Returns
+        -------
+        dict
+            Summary containing counts for total, buys, sells, holds and the hold ratio.
+        """
         total = 0
         buys = 0
         sells = 0

@@ -5,7 +5,29 @@ Modular, cross-broker, multi-strategy trading framework (work in progress). This
 
 Project Status
 --------------
-Scaffold established. Next steps: define interfaces (broker, strategy), implement simulated broker & first strategies (MACD, RSI), dynamic loader, and tests.
+Implemented (MVP scope):
+- Settings & logging subsystem
+- Dynamic strategy/broker loader
+- Core domain types (`Candle`, `OrderRequest`)
+- Strategies: MACD, RSI14 (parameterizable via `STRATEGY_PARAMS`)
+- Simulated broker (deterministic OHLCV + order simulation)
+- ExecutionGuard (duplicate signal suppression)
+- Trade CSV logger
+- Strategy parameter parsing (`STRATEGY_PARAMS` -> kwargs)
+- Backtester stub (`core/backtester.py`)
+- CLI overrides (subset)
+- Symbol management (NIFTY50, broker-provided, custom file)
+- Tests (loader, strategies, simulated broker determinism)
+- CI workflow (GitHub Actions matrix)
+
+Pending / Planned:
+- Real broker integration (Angel One API wiring)
+- Extended backtester (PnL, portfolio, metrics)
+- Additional strategies & parameter schemas
+- Risk management / position sizing module
+- Live mode safeguards & credential validation
+- Expanded test coverage (orchestrator, guard, trade logger)
+- Metrics / reporting (equity curve, Sharpe, etc.)
 
 Directory Overview (Planned)
 ----------------------------
