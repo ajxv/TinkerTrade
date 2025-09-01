@@ -1,8 +1,21 @@
-"""Logging configuration utilities (scaffold).
+"""Logging configuration utilities.
 
-Defines `setup_logging` which configures both console and rotating file
-handlers. Future enhancements: JSON formatting, per-module overrides,
-and dynamic reconfiguration.
+Provides :func:`setup_logging` which configures a global root logger with:
+ - Rotating file handler (5MB * 5 backups) under ``logs/`` directory.
+ - Console handler (stdout) always attached.
+ - Optional JSON or plain-text formatting.
+
+Idempotent: multiple calls won't duplicate handlers. Log level & format are
+resolved from explicit parameters first, then environment variables
+(`LOG_LEVEL`, `LOG_FORMAT`), finally falling back to defaults (``INFO`` / ``text``).
+
+JSON format fields: ``timestamp``, ``level``, ``module``, ``message``.
+
+Example:
+    >>> from logging_config import setup_logging
+    >>> setup_logging()  # auto-reads env vars
+    >>> import logging
+    >>> logging.getLogger(__name__).info("Initialized")
 """
 from __future__ import annotations
 
@@ -21,34 +34,43 @@ def _ensure_log_dir() -> None:
 
 
 class JsonFormatter(logging.Formatter):
-    """Very simple JSON log formatter placeholder."""
+    """Simple JSON log formatter emitting a restricted key set."""
 
     def format(self, record: logging.LogRecord) -> str:  # noqa: D401
         data = {
+            "timestamp": self.formatTime(record, "%Y-%m-%dT%H:%M:%S"),
             "level": record.levelname,
-            "name": record.name,
+            "module": record.name,
             "message": record.getMessage(),
-            "time": self.formatTime(record, "%Y-%m-%dT%H:%M:%S"),
         }
-        return json.dumps(data, separators=(",", ":"))
+        return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
-def setup_logging(level: str = "INFO", fmt: str = "text") -> None:
-    """Configure global logging handlers.
+def setup_logging(level: str | None = None, fmt: str | None = None) -> None:
+    """Configure global logging handlers (idempotent).
 
-    Args:
-        level: Minimum log level name.
-        fmt: 'text' or 'json'.
+    Parameters
+    ----------
+    level : str | None
+        Desired minimum log level (e.g. ``"DEBUG"``). If ``None`` the
+        ``LOG_LEVEL`` environment variable is used; defaults to ``INFO``.
+    fmt : str | None
+        Either ``"text"`` or ``"json"``. If ``None`` the ``LOG_FORMAT`` env
+        var is used; defaults to ``text``.
     """
+    resolved_level = (level or os.getenv("LOG_LEVEL", "INFO")).upper()
+    resolved_fmt = (fmt or os.getenv("LOG_FORMAT", "text")).lower()
+
     _ensure_log_dir()
     root = logging.getLogger()
     if root.handlers:
-        # Idempotency: avoid duplicate handlers if called multiple times.
+        # Update level if called again but keep handlers single.
+        root.setLevel(getattr(logging, resolved_level, logging.INFO))
         return
 
-    root.setLevel(getattr(logging, level.upper(), logging.INFO))
+    root.setLevel(getattr(logging, resolved_level, logging.INFO))
 
-    if fmt == "json":
+    if resolved_fmt == "json":
         formatter: logging.Formatter = JsonFormatter()
     else:
         formatter = logging.Formatter(
@@ -56,7 +78,9 @@ def setup_logging(level: str = "INFO", fmt: str = "text") -> None:
             datefmt="%Y-%m-%d %H:%M:%S",
         )
 
-    file_handler = RotatingFileHandler(LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=5)
+    file_handler = RotatingFileHandler(
+        LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=5
+    )
     file_handler.setFormatter(formatter)
     console_handler = logging.StreamHandler()
     console_handler.setFormatter(formatter)
