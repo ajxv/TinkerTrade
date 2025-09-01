@@ -1,12 +1,14 @@
 [project]
-name = "tinkertrade"
+name = "TinkerTrade"
 version = "0.1.0"
 description = "Modular cross-broker multi-strategy trading framework (scaffold)"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [ { name = "TinkerTrade Contributors" } ]
 license = { text = "MIT" }
-dependencies = []
+dependencies = [
+	# Core deps also listed in requirements.txt for traditional installs.
+]
 
 [build-system]
 requires = ["setuptools>=61.0"]

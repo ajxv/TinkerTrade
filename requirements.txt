@@ -1,2 +1,21 @@
-# (Intentionally minimal for scaffold.)
-# Add runtime dependencies here in later steps.
+##############################
+# Core Runtime Dependencies  #
+##############################
+pandas
+requests
+python-dotenv
+
+#####################################
+# Future / Optional Broker SDKs     #
+# (Uncomment when implementing)     #
+#####################################
+# smartapi-python      # Angel One SmartAPI
+# kiteconnect          # Zerodha Kite
+# alpaca-trade-api     # Alpaca
+# ibapi                # Interactive Brokers (future)
+
+#####################################
+# Notes                               
+# - Keep this minimal; avoid heavy libs unless necessary.
+# - Pin versions later for reproducibility once APIs stabilize.
+#####################################
