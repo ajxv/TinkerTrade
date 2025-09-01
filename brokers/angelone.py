@@ -1,32 +1,17 @@
-"""Angel One broker implementation (initial partial integration).
+"""Angel One broker adapter (simulation first, minimal live auth).
 
-Implements guarded SmartApi integration for authentication, instrument
-resolution, and historical candle retrieval. Falls back gracefully to
-stub behavior when SmartApi is unavailable (e.g., dependency not
-installed) or credentials are missing while in simulation mode.
-
-Key Features Implemented
-------------------------
- - Guarded import of SmartApi client (optional dependency)
- - Authentication using credentials (fallback to simulation bypass)
- - Instrument token mapping loaded from a local CSV dump (optional)
- - Interval mapping from generic timeframe (``5m``) to Angel One accepted values
- - Historical candle fetch with retry (exponential backoff)
- - Robust logging & exception handling; non-fatal in simulation mode
-
-Limitations / TODO
-------------------
- - Real order placement still simulated
- - Auto-refresh / session renewal not yet implemented
- - Instrument dump auto-download not implemented (expects local file)
- - Corporate actions / adjusted candles not handled
+Auth precedence (highest first): TOTP+MPIN > TOTP+password (legacy) > PIN.
+Simulation short-circuits auth. Supports automatic instrument JSON download.
 """
+
 from __future__ import annotations
 
 import logging
 import os
 import csv
 import time
+import json
+from io import BytesIO
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional, Tuple, Callable, Any
 import uuid
@@ -36,10 +21,18 @@ from core.types import Candle, OrderRequest
 
 logger = logging.getLogger(__name__)
 
-try:  # Guarded import; SmartApi may not be installed in all environments
+try:  # Optional dependency (trading)
     from SmartApi import SmartConnect  # type: ignore
-except Exception:  # pragma: no cover - best effort optional dep
+except Exception:  # pragma: no cover
     SmartConnect = None  # type: ignore
+try:  # Optional dependency (instrument download)
+    import requests  # type: ignore
+except Exception:  # pragma: no cover
+    requests = None  # type: ignore
+try:  # Optional dependency (TOTP)
+    import pyotp  # type: ignore
+except Exception:  # pragma: no cover
+    pyotp = None  # type: ignore
 
 
 def _retry(
@@ -47,9 +40,9 @@ def _retry(
     base_delay: float = 1.0,
     exc_types: Tuple[type, ...] = (Exception,),
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    """Simple retry decorator with exponential backoff.
+    """Retry decorator with exponential backoff (1s,2s,...).
 
-    Logs warnings on intermediate failures; final exception is re-raised.
+    Final failure propagates the exception. Intended for *transient* faults.
     """
 
     def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -58,12 +51,12 @@ def _retry(
             for attempt in range(1, attempts + 1):
                 try:
                     return fn(*args, **kwargs)
-                except exc_types as e:  # pragma: no cover - timing dependent
+                except exc_types as e:  # pragma: no cover
                     if attempt == attempts:
                         logger.error("%s failed after %d attempts: %s", fn.__name__, attempts, e)
                         raise
                     logger.warning(
-                        "%s failed (attempt %d/%d): %s -- retrying in %.1fs",
+                        "%s attempt %d/%d failed: %s (retry in %.1fs)",
                         fn.__name__, attempt, attempts, e, delay,
                     )
                     time.sleep(delay)
@@ -73,208 +66,194 @@ def _retry(
     return decorator
 
 
+class AuthenticationError(RuntimeError):
+    """Authentication failures (missing credentials / rejected login)."""
+
+
+class RateLimitError(RuntimeError):
+    """Raised when a rate limit condition is detected."""
+
+
+class OrderPlacementError(RuntimeError):
+    """Raised when a live order cannot be placed."""
+
+
 class AngelOneBroker(Broker):
-    """Skeleton Angel One broker adapter.
+    """Angel One SmartApi adapter with simulation fallback."""
 
-    Parameters
-    ----------
-    api_key : str | None
-        Placeholder for API key.
-    client_id : str | None
-        Placeholder for client id.
-    client_secret : str | None
-        Placeholder for client secret.
-    pin : str | None
-        Placeholder for PIN / TOTP (future secure handling required).
-    simulation : bool
-        Whether to operate in simulation mode; live mode will require strict
-        credential validation and safety banners.
-    """
-
-    def __init__(
-        self,
-        api_key: str | None = None,
-        client_id: str | None = None,
-        client_secret: str | None = None,
-        pin: str | None = None,
-        simulation: bool = True,
-        instruments_file: str | None = None,
-    ) -> None:
-        # Allow credentials passed explicitly OR fallback to environment variables later
-        self.api_key = api_key
-        self.client_id = client_id
-        self.client_secret = client_secret
-        self.pin = pin
+    def __init__(self, api_key: str | None = None, client_id: str | None = None,
+                 client_secret: str | None = None, pin: str | None = None,
+                 simulation: bool = True, instruments_file: str | None = None,
+                 smart_api_cls: type | None = None) -> None:
+        self.api_key = api_key; self.client_id = client_id; self.client_secret = client_secret; self.pin = pin
         self.simulation = simulation
         self.instruments_file = instruments_file or os.getenv("ANGELONE_INSTRUMENTS_FILE")
-        self._authenticated = False
-        self._connection: Optional[SmartConnect] = None  # type: ignore
-        self._access_token: Optional[str] = None
-        self._symbol_token_map: Dict[str, str] = {}
-        self._interval_map: Dict[str, str] = {
-            # Generic -> Angel One expectation
-            "1m": "ONE_MINUTE",
-            "3m": "THREE_MINUTE",
-            "5m": "FIVE_MINUTE",
-            "10m": "TEN_MINUTE",
-            "15m": "FIFTEEN_MINUTE",
-            "30m": "THIRTY_MINUTE",
-            "1h": "ONE_HOUR",
-            "1d": "ONE_DAY",
-        }
-        # Eager load instruments if file available (non-fatal)
-        if self.instruments_file:
-            try:
-                self._load_instruments(self.instruments_file)
-            except Exception as e:  # pragma: no cover - file system dependent
-                logger.warning("Failed to load instruments file '%s': %s", self.instruments_file, e)
+        self.smart_api_cls = smart_api_cls or SmartConnect; self._smartapi_available = self.smart_api_cls is not None
+        self.totp_secret = os.getenv("ANGELONE_TOTP_SECRET"); self.mpin = os.getenv("ANGELONE_MPIN")
+        self._connection: Any = None; self._access_token: str | None = None; self._refresh_token: str | None = None
+        self._token_expiry: datetime | None = None; self._authenticated = False
+        self._symbol_token_map: Dict[str, str] = {}; self._instrument_last_load: datetime | None = None
+        self._instrument_ttl = timedelta(hours=6)
+        self._interval_map: Dict[str, str] = {"1m": "ONE_MINUTE","3m": "THREE_MINUTE","5m": "FIVE_MINUTE","10m": "TEN_MINUTE","15m": "FIFTEEN_MINUTE","30m": "THIRTY_MINUTE","1h": "ONE_HOUR","1d": "ONE_DAY"}
+        if self.instruments_file and os.path.exists(self.instruments_file):
+            try: self._load_instruments(self.instruments_file)
+            except Exception as e: logger.warning("Instrument load failed (%s): %s", self.instruments_file, e)  # pragma: no cover
+        self.instruments_url = os.getenv("ANGELONE_INSTRUMENTS_URL","https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json")
+        self._json_download_attempted = False
 
     # --- Identity & Lifecycle -------------------------------------------------
-    def name(self) -> str:  # pragma: no cover - trivial
+    def name(self) -> str:  # pragma: no cover
         return "angelone"
 
     def authenticate(self) -> None:
-        """Authenticate against SmartApi (no-op in simulation without deps).
-
-        Pulls missing credentials from environment if not provided. In
-        simulation mode, authentication is optional; a warning is logged if
-        credentials are absent. In live mode, absence of any credential raises.
-        """
         if self._authenticated:
             return
-        # Backfill credentials from environment if not explicitly provided
+        if self.simulation:
+            self._authenticated = True
+            logger.info("AngelOne authentication skipped (simulation)")
+            return
+        # Load / refresh credentials (env may change between test cases)
         self.api_key = self.api_key or os.getenv("ANGELONE_API_KEY")
         self.client_id = self.client_id or os.getenv("ANGELONE_CLIENT_ID")
         self.client_secret = self.client_secret or os.getenv("ANGELONE_CLIENT_SECRET")
         self.pin = self.pin or os.getenv("ANGELONE_PIN")
-
-        missing = [
-            k for k, v in {
-                "api_key": self.api_key,
-                "client_id": self.client_id,
-                "client_secret": self.client_secret,
-                "pin": self.pin,
-            }.items() if not v
-        ]
-        if missing:
-            if self.simulation:
-                logger.info(
-                    "Simulation mode: skipping authentication; missing credentials: %s", ", ".join(missing)
-                )
-                self._authenticated = True
-                return
-            raise RuntimeError(f"Missing credentials for live mode: {', '.join(missing)}")
-
-        if SmartConnect is None:
-            if self.simulation:
-                logger.warning("SmartApi library not installed; proceeding in simulation mode.")
-                self._authenticated = True
-                return
-            raise RuntimeError("SmartApi dependency missing for live Angel One operation")
-
+        self.mpin = self.mpin or os.getenv("ANGELONE_MPIN")
+        self.totp_secret = os.getenv("ANGELONE_TOTP_SECRET")  # always re-read
+        if not self._smartapi_available:
+            raise AuthenticationError("SmartApi SDK not installed.")
+        if not self.api_key or not self.client_id:
+            raise AuthenticationError("Missing api_key/client_id")
+        # Optional TOTP generation
+        otp_value: Optional[str] = None
+        if self.totp_secret:
+            if not pyotp:
+                raise AuthenticationError("pyotp not installed but ANGELONE_TOTP_SECRET provided")
+            try:
+                otp_value = pyotp.TOTP(self.totp_secret).now()  # type: ignore
+                logger.debug("Generated TOTP (masked)")
+            except Exception as exc:  # pragma: no cover - rare
+                raise AuthenticationError(f"TOTP generation failed: {exc}")
+        # Create connection
         try:
-            self._connection = SmartConnect(api_key=self.api_key)  # type: ignore
-            # Pseudo flow: generate session (actual API may differ)
-            session = self._connection.generateSession(self.client_id, self.client_secret)  # type: ignore[attr-defined]
-            self._access_token = session.get("access_token")  # type: ignore
-            if not self._access_token:
-                raise RuntimeError("No access_token in authentication response")
-            logger.info("Angel One authentication successful (masked)")
-        except Exception as exc:  # pragma: no cover - network interaction
-            if self.simulation:
-                logger.warning("Authentication failed; staying in simulation mode: %s", exc)
-                self._authenticated = True
+            self._connection = self.smart_api_cls(api_key=self.api_key)  # type: ignore
+        except Exception as exc:
+            raise AuthenticationError(f"Connection init failed: {exc}")
+        # Attempt password path first if client_secret present
+        if self.client_secret:
+            try:
+                self._login_with_password(otp_value)
+                logger.info("AngelOne authentication successful (%s)", "TOTP+password" if otp_value else "password")
                 return
-            raise
-        self._authenticated = True
+            except AuthenticationError as exc:
+                if "AB7001" in str(exc) and self.mpin:
+                    logger.warning("Password login deprecated (AB7001). Falling back to MPIN.")
+                else:
+                    if not self.mpin:
+                        raise
+        # MPIN path
+        if self.mpin:
+            self._login_with_mpin(otp_value)
+            logger.info("AngelOne authentication successful (%s)", "MPIN+TOTP" if otp_value else "MPIN")
+            return
+        # PIN fallback (legacy) if available
+        if self.pin:
+            try:
+                self._login_with_password(otp_value if otp_value else self.pin)
+                logger.info("AngelOne authentication successful (PIN path)")
+                return
+            except AuthenticationError as exc:
+                raise AuthenticationError(f"PIN authentication failed: {exc}")
+        raise AuthenticationError("No viable authentication method (need MPIN, client_secret, or PIN)")
 
-    def shutdown(self) -> None:  # pragma: no cover - trivial placeholder
+    def shutdown(self) -> None:  # pragma: no cover
         self._authenticated = False
+        self._connection = None
+        self._access_token = None
+        self._refresh_token = None
+        self._token_expiry = None
 
     # --- Symbols --------------------------------------------------------------
     def get_symbols(self) -> List[str]:
-        """Return available symbols (keys of instrument map)."""
         if not self._symbol_token_map:
-            # Attempt lazy load if file path becomes available later
             if self.instruments_file and os.path.exists(self.instruments_file):
                 try:
                     self._load_instruments(self.instruments_file)
-                except Exception as e:  # pragma: no cover
-                    logger.warning("Instrument load failure: %s", e)
+                except Exception as exc:  # pragma: no cover
+                    logger.warning("Instrument load error: %s", exc)
+            else:
+                self._maybe_download_instruments_json()
+        self._maybe_reload_instruments()
         return list(self._symbol_token_map.keys())
 
     def resolve_symbol(self, symbol: str) -> str | None:
-        """Return instrument token for a trading symbol (lazy-load if needed)."""
-        if symbol in self._symbol_token_map:
-            return self._symbol_token_map[symbol]
-        # Lazy load attempt
-        if self.instruments_file and os.path.exists(self.instruments_file):
-            try:
-                self._load_instruments(self.instruments_file)
-            except Exception as e:  # pragma: no cover
-                logger.warning("Instrument reload failed: %s", e)
-        return self._symbol_token_map.get(symbol)
+        sym = symbol.upper()
+        tok = self._symbol_token_map.get(sym)
+        if tok:
+            return tok
+        if not self._symbol_token_map:
+            if self.instruments_file and os.path.exists(self.instruments_file):
+                try:
+                    self._load_instruments(self.instruments_file)
+                    return self._symbol_token_map.get(sym)
+                except Exception as exc:  # pragma: no cover
+                    logger.warning("Lazy instrument load failed: %s", exc)
+            else:
+                self._maybe_download_instruments_json()
+                return self._symbol_token_map.get(sym)
+        return None
 
     # --- Market Data ---------------------------------------------------------
     @_retry()
     def fetch_candles(self, symbol: str, interval: str, limit: int) -> List[Candle]:
-        """Fetch historical candles for symbol.
-
-        Uses SmartApi if available; otherwise returns an empty list (simulation
-        fallback). Interval is mapped via internal interval map; if mapping is
-        missing a warning is logged and an empty list returned.
-        """
-        mapped = self._interval_map.get(interval)
-        if not mapped:
-            logger.warning("Unsupported interval '%s' for AngelOne; returning []", interval)
+        resolved = self._interval_map.get(interval)
+        if not resolved:
+            logger.warning("Unsupported interval '%s'", interval)
             return []
+        limit = max(1, min(limit, 1000))
         token = self.resolve_symbol(symbol) or symbol
-        if SmartConnect is None or not self._connection:
-            # Without API dependency, cannot fetch real candles
-            logger.debug("SmartApi unavailable or unauthenticated; returning [] for %s", symbol)
+        if self.simulation or not self._smartapi_available:
+            return []
+        self._ensure_session()
+        if not self._connection:
             return []
         try:
-            # Placeholder parameters; actual SmartApi signature may differ
-            # Example hypothetical call:
             end = datetime.now(timezone.utc)
-            start = end - timedelta(minutes=limit * 5)  # heuristic window
-            response = self._connection.getCandleData(  # type: ignore[attr-defined]
+            # Basic heuristic for start time
+            start = end - timedelta(minutes=limit * (int(interval[:-1]) if interval[:-1].isdigit() else 5))
+            raw = self._api_call(
+                getattr(self._connection, "getCandleData"),  # type: ignore[attr-defined]
                 token=token,
-                interval=mapped,
+                interval=resolved,
                 fromdate=start.strftime("%Y-%m-%d %H:%M"),
                 todate=end.strftime("%Y-%m-%d %H:%M"),
             )
-            candles_raw = response.get("data", []) if isinstance(response, dict) else []  # type: ignore
+            data = raw.get("data") if isinstance(raw, dict) else []  # type: ignore
             candles: List[Candle] = []
-            for row in candles_raw[-limit:]:  # slice to limit
-                # Expected row format assumption: [timestamp, o, h, l, c, v]
+            for r in data[-limit:]:
                 try:
-                    ts, o, h, l, c, v = row
-                    dt = datetime.fromtimestamp(ts, tz=timezone.utc) if isinstance(ts, (int, float)) else datetime.strptime(ts, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-                    candles.append(Candle(
-                        timestamp=dt,
-                        open=float(o), high=float(h), low=float(l), close=float(c), volume=int(v)
-                    ))
-                except Exception as parse_exc:  # pragma: no cover - defensive
-                    logger.debug("Skipping malformed candle row %s: %s", row, parse_exc)
-            candles.sort(key=lambda x: x.timestamp)
+                    ts_raw = r[0]
+                    if isinstance(ts_raw, (int, float)):
+                        ts = datetime.fromtimestamp(ts_raw, tz=timezone.utc)
+                    else:
+                        try:
+                            ts = datetime.strptime(ts_raw, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                        except Exception:
+                            ts = datetime.fromisoformat(ts_raw).astimezone(timezone.utc)
+                    o, h, l, c, v = float(r[1]), float(r[2]), float(r[3]), float(r[4]), int(r[5])
+                    candles.append(Candle(timestamp=ts, open=o, high=h, low=l, close=c, volume=v))
+                except Exception as parse_exc:  # pragma: no cover
+                    logger.debug("Malformed candle row skipped %s: %s", r, parse_exc)
+            candles.sort(key=lambda c: c.timestamp)
             return candles
-        except Exception as exc:  # pragma: no cover - network path
-            logger.warning("Candle fetch failed for %s: %s", symbol, exc)
+        except Exception as exc:  # pragma: no cover
+            if self.simulation:
+                logger.warning("fetch_candles error (sim fallback) %s: %s", symbol, exc)
+                return []
             raise
 
     # --- Orders ---------------------------------------------------------------
+    @_retry()
     def place_order(self, order_request: OrderRequest, simulate: bool = True) -> dict:
-        """Place (or simulate) an order.
-
-        In simulation mode returns an immediate 'FILLED'. Live mode raises
-        NotImplementedError until real integration is completed.
-
-        TODO (live mode):
-         - Translate OrderRequest to SmartAPI order payload
-         - Submit order, handle response, map statuses
-         - Implement error pathways & retries
-        """
         order_request.validate_basic()
         if simulate or self.simulation:
             resp = {
@@ -283,56 +262,261 @@ class AngelOneBroker(Broker):
                 "side": order_request.side,
                 "quantity": order_request.quantity,
                 "order_type": order_request.order_type,
+                "product": getattr(order_request, "product", "CNC"),
                 "status": "FILLED",
                 "simulate": True,
-                "broker": self.name(),
                 "timestamp": datetime.now(timezone.utc).isoformat(),
+                "broker": self.name(),
             }
             logger.info("Simulated order: %s", resp)
             return resp
-        raise NotImplementedError("Live order placement TODO for Angel One broker.")
+        if order_request.order_type != "market":
+            raise NotImplementedError("Only MARKET orders supported in live mode (yet)")
+        self._ensure_session()
+        if not self._connection:
+            raise OrderPlacementError("No active connection")
+        try:
+            payload = {
+                "symbol": self.resolve_symbol(order_request.symbol) or order_request.symbol,
+                "side": order_request.side.upper(),
+                "qty": order_request.quantity,
+                "type": "MARKET",
+                "productType": getattr(order_request, "product", "CNC"),
+            }
+            raw = self._api_call(getattr(self._connection, "placeOrder"), payload)  # type: ignore[attr-defined]
+            order_id = None
+            status = "PENDING"
+            if isinstance(raw, dict):  # type: ignore
+                order_id = raw.get("order_id") or raw.get("data", {}).get("orderid")
+                status = raw.get("status") or status
+            if not order_id:
+                raise OrderPlacementError(f"No order id in response: {raw!r}")
+            resp = {
+                "order_id": order_id,
+                "symbol": order_request.symbol,
+                "side": order_request.side,
+                "quantity": order_request.quantity,
+                "order_type": order_request.order_type,
+                "product": getattr(order_request, "product", "CNC"),
+                "status": status,
+                "simulate": False,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "broker": self.name(),
+            }
+            logger.info("Live order placed: %s", {k: resp[k] for k in ('order_id','symbol','side','quantity','status')})
+            return resp
+        except OrderPlacementError:
+            raise
+        except Exception as exc:  # pragma: no cover
+            raise OrderPlacementError(f"Order placement failed: {exc}") from exc
 
     # --- Market State --------------------------------------------------------
     def is_market_open(self) -> bool:
-        # TODO: implement time / holiday calendar check
-        return True
+        # Simplistic India market hours (Mon-Fri 09:15-15:30 local)
+        try:
+            from zoneinfo import ZoneInfo  # Python 3.9+
+            now_local = datetime.now(ZoneInfo("Asia/Kolkata"))
+        except Exception:  # pragma: no cover
+            now_local = datetime.utcnow()
+        if now_local.weekday() > 4:
+            return False
+        start = now_local.replace(hour=9, minute=15, second=0, microsecond=0)
+        end = now_local.replace(hour=15, minute=30, second=0, microsecond=0)
+        return start <= now_local <= end
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
-    def _load_instruments(self, path: str) -> None:
-        """Load instrument token mapping from a CSV file.
+    def _ensure_session(self) -> None:
+        if self.simulation:
+            return
+        if not self._authenticated:
+            self.authenticate()
+        if self._token_expiry and datetime.now(timezone.utc) > self._token_expiry - timedelta(minutes=5):
+            self._refresh_session()
 
-        Expected columns (flexible order, header row required): must include
-        'symbol' and 'token' (case-insensitive). Extra columns ignored.
-        """
-        symbol_idx = token_idx = None
-        mapping: Dict[str, str] = {}
-        with open(path, newline="") as f:
-            reader = csv.reader(f)
+    def _refresh_session(self) -> None:
+        if not self._connection or not self._smartapi_available:
+            return
+        try:
+            session = self._connection.generateSession(self.client_id, self.client_secret)  # type: ignore[attr-defined]
+            self._access_token = session.get("access_token")  # type: ignore[index]
+            self._refresh_token = session.get("refresh_token")  # type: ignore[index]
+            self._token_expiry = datetime.now(timezone.utc) + timedelta(hours=23)
+            logger.info("AngelOne token refreshed")
+        except Exception as exc:  # pragma: no cover
+            logger.warning("Token refresh failed: %s", exc)
+    # --- Auth helpers -------------------------------------------------
+    def _set_tokens_from_response(self, resp: dict) -> None:
+        self._access_token = resp.get("access_token")
+        self._refresh_token = resp.get("refresh_token")
+        if not self._access_token:
+            raise AuthenticationError("No access_token in response")
+        self._token_expiry = datetime.now(timezone.utc) + timedelta(minutes=50)
+        self._authenticated = True
+
+    def _login_with_password(self, otp_value: Optional[str]) -> None:
+        if not self._connection:
+            raise AuthenticationError("No connection")
+        try:
+            # Attempt 3-arg first; fallback to 2-arg
+            session = None
+            try:
+                session = self._connection.generateSession(self.client_id, self.client_secret, otp_value or "")  # type: ignore[attr-defined]
+            except TypeError:
+                session = self._connection.generateSession(self.client_id, self.client_secret)  # type: ignore[attr-defined]
+            if isinstance(session, dict) and session.get("status") is False and session.get("errorcode") == "AB7001":
+                raise AuthenticationError("AB7001 password deprecated")
+            self._set_tokens_from_response(session)
+        except AuthenticationError:
+            raise
+        except Exception as exc:
+            msg = str(exc)
+            if "AB7001" in msg:
+                raise AuthenticationError("AB7001 password deprecated")
+            if "otp" in msg.lower() or "time" in msg.lower():
+                logger.warning("OTP/time related auth issue; check system clock & TOTP secret")
+            raise AuthenticationError(f"Password auth failed: {exc}")
+
+    def _login_with_mpin(self, otp_value: Optional[str]) -> None:
+        if not self._connection:
+            raise AuthenticationError("No connection")
+        funcs = [
+            getattr(self._connection, n, None) for n in (
+                "generateSessionByMpin", "loginWithMpin", "generateTokenByMPIN"
+            )
+        ]
+        login_func = next((f for f in funcs if callable(f)), None)
+        if not login_func:
+            raise AuthenticationError("MPIN method not found in SDK")
+        try:
+            session = login_func(self.client_id, self.mpin, otp_value or "")  # type: ignore
+            self._set_tokens_from_response(session)
+        except AuthenticationError:
+            raise
+        except Exception as exc:
+            msg = str(exc)
+            if "otp" in msg.lower() or "time" in msg.lower():
+                logger.warning("OTP/time related auth issue; check system clock & TOTP secret")
+            raise AuthenticationError(f"MPIN auth failed: {exc}")
+
+    def _load_instruments(self, path: str) -> None:
+        with open(path, newline="") as fh:
+            reader = csv.reader(fh)
             header = next(reader, None)
             if not header:
                 raise ValueError("Empty instruments file")
-            lower_header = [h.lower() for h in header]
-            for i, col in enumerate(lower_header):
+            lh = [h.lower() for h in header]
+            sym_idx = tok_idx = None
+            for i, col in enumerate(lh):
                 if col == "symbol":
-                    symbol_idx = i
+                    sym_idx = i
                 elif col in {"token", "instrumenttoken", "instrument_token"}:
-                    token_idx = i
-            if symbol_idx is None or token_idx is None:
-                raise ValueError("Instruments file missing required symbol/token columns")
+                    tok_idx = i
+            if sym_idx is None or tok_idx is None:
+                raise ValueError("Instrument file missing symbol/token columns")
+            loaded = 0
             for row in reader:
-                if len(row) <= max(symbol_idx, token_idx):  # type: ignore[arg-type]
+                if len(row) <= max(sym_idx, tok_idx):
                     continue
-                sym = row[symbol_idx].strip().upper()
-                tok = row[token_idx].strip()
+                sym = row[sym_idx].strip().upper()
+                tok = row[tok_idx].strip()
                 if sym and tok:
-                    mapping[sym] = tok
-        if mapping:
-            self._symbol_token_map.update(mapping)
-            logger.info("Loaded %d instruments (total %d)", len(mapping), len(self._symbol_token_map))
-        else:
-            logger.warning("No instruments loaded from %s", path)
+                    self._symbol_token_map[sym] = tok
+                    loaded += 1
+        self._instrument_last_load = datetime.now(timezone.utc)
+        logger.info("Loaded %d instruments (total=%d)", loaded, len(self._symbol_token_map))
 
+    def _maybe_reload_instruments(self) -> None:
+        if not self.instruments_file or not self._instrument_last_load:
+            return
+        if datetime.now(timezone.utc) - self._instrument_last_load > self._instrument_ttl:
+            try:
+                self._load_instruments(self.instruments_file)
+            except Exception as exc:  # pragma: no cover
+                logger.warning("Instrument TTL reload failed: %s", exc)
 
-__all__ = ["AngelOneBroker"]
+    # ------------------------------------------------------------------
+    # JSON instrument download fallback
+    # ------------------------------------------------------------------
+    def _maybe_download_instruments_json(self) -> None:
+        """Download instruments JSON if CSV absent and not already attempted.
+
+        Mapping rules:
+        * SYMBOL (as-is, uppercased) -> token
+        * If symbol ends with -EQ, also map root (before -EQ) if not conflicting
+        * If name present and distinct, map NAME -> token
+
+        The endpoint provides a daily snapshot; last_price fields are stale.
+        This method is idempotent for a single run (guarded by a flag).
+        """
+        if self._json_download_attempted:
+            return
+        self._json_download_attempted = True
+        if not self.instruments_url:
+            return
+        if requests is None:  # pragma: no cover
+            logger.warning("requests not installed; cannot download instruments JSON")
+            return
+        try:
+            resp = requests.get(self.instruments_url, timeout=15)  # type: ignore[arg-type]
+            resp.raise_for_status()
+            text = resp.text.strip()
+            if text.startswith("["):
+                data = resp.json()
+            else:
+                # Fallback: try to treat as gzip or JSON string
+                content = resp.content
+                try:
+                    # Some docs mention gzip; attempt transparently
+                    import gzip  # local import to avoid overhead
+                    with gzip.GzipFile(fileobj=BytesIO(content)) as gz:  # type: ignore
+                        data = json.loads(gz.read().decode("utf-8"))
+                except Exception:
+                    data = json.loads(content.decode("utf-8"))
+            loaded = 0
+            for item in data:
+                try:
+                    token = item.get("token")
+                    symbol = item.get("symbol")
+                    name = item.get("name")
+                    if not token or not symbol:
+                        continue
+                    sym_up = symbol.strip().upper()
+                    self._symbol_token_map[sym_up] = token
+                    if sym_up.endswith("-EQ"):
+                        root = sym_up[:-3]
+                        self._symbol_token_map.setdefault(root, token)
+                    if name:
+                        nm = name.strip().upper()
+                        if nm and nm not in self._symbol_token_map:
+                            self._symbol_token_map[nm] = token
+                    loaded += 1
+                except Exception as parse_exc:  # pragma: no cover
+                    logger.debug("Skipping malformed instrument row: %s", parse_exc)
+            if loaded:
+                self._instrument_last_load = datetime.now(timezone.utc)
+                logger.info(
+                    "Downloaded instruments JSON: loaded=%d map_size=%d", loaded, len(self._symbol_token_map)
+                )
+        except Exception as exc:  # pragma: no cover
+            logger.warning("Instrument JSON download failed: %s", exc)
+
+    @_retry()
+    def _api_call(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        return func(*args, **kwargs)
+
+    def _maybe_warn_live(self) -> None:  # pragma: no cover - orchestrator handles banner; helper available
+        if not self.simulation:
+            logger.warning("*** LIVE MODE (AngelOneBroker) *** Ensure risk controls are active.")
+
+    def _reset_instrument_cache(self) -> None:  # pragma: no cover - test helper
+        self._symbol_token_map.clear()
+        self._instrument_last_load = None
+
+__all__ = [
+    "AngelOneBroker",
+    "AuthenticationError",
+    "RateLimitError",
+    "OrderPlacementError",
+]

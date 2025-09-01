@@ -48,6 +48,7 @@ def parse_cli_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--interval", dest="candle_interval", help="Candle interval (e.g. 5m, 15m, 1h)")
     parser.add_argument("--limit", dest="candle_limit", type=int, help="Number of candles to fetch (must be >50)")
     parser.add_argument("--quantity", dest="order_quantity", type=int, help="Default order quantity")
+    parser.add_argument("--product", dest="order_product", help="Order product type (e.g. CNC, MIS)")
     return parser.parse_args(argv)
 
 
@@ -59,6 +60,7 @@ def apply_cli_overrides(base: Settings, args: argparse.Namespace) -> Settings:
         "strategy_name",
         "symbols_source",
         "candle_interval",
+    "order_product",
     ]:
         val = getattr(args, field, None)
         if val:

@@ -10,6 +10,7 @@ python-dotenv
 # (Uncomment when implementing)     #
 #####################################
 # smartapi-python      # Angel One SmartAPI
+# pyotp                # TOTP (set ANGELONE_TOTP_SECRET)
 # kiteconnect          # Zerodha Kite
 # alpaca-trade-api     # Alpaca
 # ibapi                # Interactive Brokers (future)

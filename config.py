@@ -73,6 +73,9 @@ class Settings:
     candle_limit: int = _parse_int(os.getenv("CANDLE_LIMIT"), 150)
     order_quantity: int = _parse_int(os.getenv("ORDER_QUANTITY"), 1)
     timezone: str = os.getenv("TIMEZONE", "Asia/Kolkata")
+    # Order product (e.g., CNC for delivery, MIS for intraday). Default CNC is
+    # safest. Brokers ignoring this will treat as no-op.
+    order_product: str = os.getenv("ORDER_PRODUCT", "CNC").upper()
     # Note: SYMBOLS_FILE environment variable (if set) overrides the path used
     # by utils.symbol_fetcher for custom symbol universes. It is intentionally
     # not stored here since it's primarily an I/O concern and optional.
@@ -104,6 +107,9 @@ class Settings:
             errors.append("candle_interval should end with one of ['m','h','d'] (got %r)" % self.candle_interval)
         if errors:
             raise ValueError("Settings validation failed: " + "; ".join(errors))
+        # Basic product validation (alphanumeric, limited length)
+        if not self.order_product.isalnum() or len(self.order_product) > 6:
+            raise ValueError(f"order_product appears invalid: {self.order_product}")
         return self
 
     def to_dict(self) -> Dict[str, Any]:  # Convenience for logging/debugging
@@ -116,6 +122,7 @@ class Settings:
             "candle_limit": self.candle_limit,
             "order_quantity": self.order_quantity,
             "timezone": self.timezone,
+            "order_product": self.order_product,
             "log_level": self.log_level,
             "log_format": self.log_format,
         }
@@ -175,7 +182,11 @@ def get_settings() -> Settings:
     """
     global _cached_settings
     if _cached_settings is None:
-        _cached_settings = Settings().validate()
+        # Re-evaluate dynamic fields that users may toggle between test runs
+        # after module import (notably ORDER_PRODUCT) by passing explicitly.
+        _cached_settings = Settings(
+            order_product=os.getenv("ORDER_PRODUCT", "CNC").upper()
+        ).validate()
     return _cached_settings
 
 

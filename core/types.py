@@ -78,6 +78,10 @@ class OrderRequest:
     order_type: OrderTypeLiteral = "market"
     price: float | None = None
     time_in_force: str | None = None
+    # Product type (broker-specific notion of delivery vs intraday). For
+    # Angel One this maps to CNC (delivery) or MIS (intraday). Defaulting to
+    # CNC is the safest (no auto-squareoff risk). Other brokers may ignore.
+    product: str = "CNC"
 
     def validate_basic(self) -> None:
         """Perform simple sanity checks; raise ValueError on failure."""
@@ -95,6 +99,7 @@ class OrderRequest:
             "order_type": self.order_type,
             "price": self.price,
             "time_in_force": self.time_in_force,
+            "product": self.product,
         }
 
 

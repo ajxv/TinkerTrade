@@ -28,6 +28,7 @@ CSV_HEADERS = [
     "side",
     "quantity",
     "price",
+    "product",
     "simulate",
     "signal_context",
 ]
@@ -73,6 +74,7 @@ class TradeLogger:
             "side": order.get("side"),
             "quantity": order.get("quantity"),
             "price": price,
+            "product": order.get("product", row_ctx.get("product", "CNC")),
             "simulate": order.get("simulate", True),
             "signal_context": json.dumps(row_ctx.get("signal_context", {}), separators=(",", ":")),
         }
