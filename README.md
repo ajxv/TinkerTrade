@@ -60,6 +60,34 @@ Disclaimer
 ----------
 This codebase is pre-release and not suitable for live trading. No warranties.
 
+Custom Symbol Universe
+----------------------
+To use a custom list of symbols:
+1. Copy `symbols.example.txt` to `symbols.txt` (this file is ignored by git).
+2. Edit `symbols.txt` adding one symbol per line.
+3. Set environment variable `SYMBOLS_SOURCE=custom` (and optionally `SYMBOLS_FILE=/absolute/path/to/your/list.txt`).
+
+Rules & Validation:
+- Lines beginning with `#` or blank lines are ignored.
+- Symbols are uppercased automatically.
+- Allowed characters: A-Z 0-9 . - &
+- Trailing commas or semicolons are stripped.
+- Duplicates are removed; a WARNING log lists duplicate entries.
+- Invalid symbols (containing other characters) are skipped with a WARNING.
+
+Why `symbols.txt` is .gitignored:
+- Prevent accidental leakage of proprietary watchlists.
+- Avoid noisy diffs when contributors use different universes.
+
+Environment Override:
+- Use `SYMBOLS_FILE` to point to an alternative custom symbols file (works with `SYMBOLS_SOURCE=custom`).
+
+Troubleshooting:
+- File missing: You'll see `FileNotFoundError` advising to copy `symbols.example.txt`.
+- Empty list: A `ValueError` prompts you to edit the file.
+- Invalid symbols skipped: Check logs for WARNING lines referencing offending entries.
+- No duplicates reported but missing symbols: Ensure lines are not commented or blank.
+
 Environment Variables
 ---------------------
 | Variable | Purpose | Default |

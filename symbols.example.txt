@@ -1,0 +1,31 @@
+# Custom Symbol Universe Template
+# --------------------------------
+# Purpose: Define a custom list of symbols for TinkerTrade when using
+#          symbols-source=custom.
+#
+# Usage:
+# 1. Copy this file to: symbols.txt  (kept out of git by .gitignore)
+# 2. Edit symbols.txt adding/removing symbols as needed.
+# 3. Set environment variable SYMBOLS_SOURCE=custom (and optionally
+#    SYMBOLS_FILE=/absolute/path/to/symbols.txt if not in repo root).
+#
+# Formatting Rules:
+# - One symbol per line.
+# - Lines starting with '#' are comments.
+# - Blank lines are ignored.
+# - Trailing commas or semicolons are stripped automatically.
+# - Allowed characters: A–Z 0–9 . - &
+# - Symbols are uppercased automatically.
+# - Duplicates are removed (a WARNING is logged listing duplicates found).
+#
+# Examples (subset of NIFTY50):
+RELIANCE
+TCS
+INFY
+HDFCBANK
+ICICIBANK
+ASIANPAINT
+ITC
+SBIN
+LT
+AXISBANK

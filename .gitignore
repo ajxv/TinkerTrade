@@ -54,3 +54,4 @@ secrets*.json
 
 # Generated data
 trades.csv
+symbols.txt

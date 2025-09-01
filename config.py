@@ -72,6 +72,9 @@ class Settings:
     candle_limit: int = _parse_int(os.getenv("CANDLE_LIMIT"), 150)
     order_quantity: int = _parse_int(os.getenv("ORDER_QUANTITY"), 1)
     timezone: str = os.getenv("TIMEZONE", "Asia/Kolkata")
+    # Note: SYMBOLS_FILE environment variable (if set) overrides the path used
+    # by utils.symbol_fetcher for custom symbol universes. It is intentionally
+    # not stored here since it's primarily an I/O concern and optional.
 
     # Strategy params raw (future parsing)
     strategy_params_raw: str = os.getenv("STRATEGY_PARAMS", "")
