@@ -15,7 +15,7 @@ class Position:
     symbol: str
     side: str  # 'buy' (long) or 'sell' (short entry)
     quantity: int
-    entry_price: float
+    entry_price: float | None
     stop_price: float | None = None
     target_price: float | None = None
     opened_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
@@ -28,11 +28,15 @@ class Position:
     def unrealized_pnl(self, last_price: float | None) -> float | None:
         if last_price is None:
             return None
+        if self.entry_price is None:
+            return None
         direction = 1 if self.side == 'buy' else -1
         return (last_price - self.entry_price) * self.quantity * direction
 
     def realized_pnl(self) -> float | None:
         if self.exit_price is None:
+            return None
+        if self.entry_price is None:
             return None
         direction = 1 if self.side == 'buy' else -1
         return (self.exit_price - self.entry_price) * self.quantity * direction
@@ -48,7 +52,7 @@ class PositionManager:
         self._positions: Dict[str, Position] = {}
 
     # --- CRUD -----------------------------------------------------------------
-    def create(self, symbol: str, side: str, quantity: int, entry_price: float, stop_price: float | None, target_price: float | None, metadata: Dict[str, Any] | None = None) -> Position:
+    def create(self, symbol: str, side: str, quantity: int, entry_price: float | None, stop_price: float | None, target_price: float | None, metadata: Dict[str, Any] | None = None) -> Position:
         pos = Position(symbol=symbol, side=side, quantity=quantity, entry_price=entry_price, stop_price=stop_price, target_price=target_price, metadata=dict(metadata or {}))
         self._positions[symbol] = pos
         return pos

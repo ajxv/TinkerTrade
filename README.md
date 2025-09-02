@@ -12,6 +12,7 @@ Core Highlights
 - CSV trade log (appends simulated & future live fills).
 - Early exit management layer (positions, stop/target evaluation, auto square-off cutoff).
  - Optional dynamic single-symbol auto-selection (scoring heuristics per strategy; no switching while a position is open).
+ - Same-day resume (rebuild open positions & guard state from trade log).
 
 Roadmap (abridged)
 ------------------
@@ -79,6 +80,7 @@ Docs Index
  - Strategy (ORB breakout): `docs/strategies/ORB.md`
  - Exits overview: `docs/exits.md`
  - Dynamic symbol selection: `docs/best_symbol_selection.md`
+ - Resume: `docs/resume.md`
 
 Continuous / Bot Mode
 ---------------------

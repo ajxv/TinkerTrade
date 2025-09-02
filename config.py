@@ -85,6 +85,9 @@ class Settings:
     auto_select_candidates: int = _parse_int(os.getenv("AUTO_SELECT_CANDIDATES"), 50)
     auto_select_source: str = os.getenv("AUTO_SELECT_SOURCE", "nifty50")
     auto_select_refresh_minutes: int = _parse_int(os.getenv("AUTO_SELECT_REFRESH_MINUTES"), 0)
+    # Resume capability
+    resume_enabled: bool = _parse_bool(os.getenv("RESUME_ENABLED"), False)
+    resume_strict: bool = _parse_bool(os.getenv("RESUME_STRICT"), False)
     # Note: SYMBOLS_FILE environment variable (if set) overrides the path used
     # by utils.symbol_fetcher for custom symbol universes. It is intentionally
     # not stored here since it's primarily an I/O concern and optional.
@@ -139,6 +142,8 @@ class Settings:
             "auto_select_candidates": self.auto_select_candidates,
             "auto_select_source": self.auto_select_source,
             "auto_select_refresh_minutes": self.auto_select_refresh_minutes,
+            "resume_enabled": self.resume_enabled,
+            "resume_strict": self.resume_strict,
             "log_level": self.log_level,
             "log_format": self.log_format,
         }

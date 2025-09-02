@@ -35,6 +35,8 @@ CSV_HEADERS = [
     "target_hit",
     "simulate",
     "signal_context",
+    "session_id",
+    "strategy_params_hash",
 ]
 
 
@@ -114,6 +116,8 @@ class TradeLogger:
             "target_hit": row_ctx.get("target_hit", ""),
             "simulate": order.get("simulate", True),
             "signal_context": json.dumps(row_ctx.get("signal_context", {}), separators=(",", ":")),
+            "session_id": row_ctx.get("session_id", ""),
+            "strategy_params_hash": row_ctx.get("strategy_params_hash", ""),
         }
         with self._lock:
             self._ensure_header()

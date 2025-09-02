@@ -24,6 +24,7 @@ from core.positions import PositionManager
 from utils.symbol_fetcher import get_symbols
 from utils.trade_logger import TradeLogger
 from utils.best_symbol_selector import select_best_symbol
+from resume.state_restore import load_day_state, canonical_params_hash
 
 
 def parse_cli_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -50,6 +51,9 @@ def parse_cli_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--max-iterations", type=int, help="Stop after N loop iterations")
     parser.add_argument("--max-trades", type=int, help="Stop after placing N orders (buy/sell)")
     parser.add_argument("--market-close-cutoff", type=str, default="15:15", help="HH:MM local cutoff (stop before close)")
+    # Resume feature
+    parser.add_argument("--resume", action="store_true", help="Attempt same-day resume from trades log")
+    parser.add_argument("--resume-strict", action="store_true", help="Fail if inconsistencies during resume")
     # Auto symbol selection
     parser.add_argument("--auto-select-symbol", action="store_true", help="Enable dynamic best symbol selection (overrides symbols list)")
     parser.add_argument("--auto-candidates", type=int, help="Max candidate symbols to evaluate (default from env 50)")
@@ -89,6 +93,11 @@ def apply_cli_overrides(base: Settings, args: argparse.Namespace) -> Settings:
         updates["auto_select_source"] = args.auto_source
     if getattr(args, "auto_refresh_minutes", None) is not None:
         updates["auto_select_refresh_minutes"] = args.auto_refresh_minutes
+    # Resume overrides
+    if getattr(args, "resume", False):
+        updates["resume_enabled"] = True
+    if getattr(args, "resume_strict", False):
+        updates["resume_strict"] = True
     if not updates:
         return base
     return replace(base, **updates).validate()
@@ -397,6 +406,42 @@ def main() -> None:
     max_iter = args.max_iterations
     max_trades = args.max_trades
     cutoff = args.market_close_cutoff
+    # Resume (same-day) -------------------------------------------------------
+    if getattr(settings, 'resume_enabled', False):
+        try:
+            params_hash = canonical_params_hash(settings.strategy_params_raw)
+            today = datetime.now().date().isoformat()
+            rs = load_day_state(trade_logger.path, strategy.name, params_hash, today, strict=getattr(settings, 'resume_strict', False))
+            if rs.params_hash_mismatch:
+                if getattr(settings, 'resume_strict', False):
+                    log.error("Resume aborted: strategy params hash mismatch")
+                else:
+                    log.warning("Resume: params hash mismatch; continuing without strict enforcement")
+            # Create positions into PositionManager used by run_once
+            if rs.open_positions:
+                if not hasattr(run_once, '_pos_manager'):
+                    from core.positions import PositionManager as _PM
+                    run_once._pos_manager = _PM()  # type: ignore[attr-defined]
+                pm = getattr(run_once, '_pos_manager')  # type: ignore
+                pm._positions.update(rs.open_positions)  # type: ignore[attr-defined]
+                # Seed guard
+                guard_store = getattr(guard, '_store', None)
+                if guard_store is not None:
+                    for (sym, side), ts_list in rs.guard_timestamps.items():
+                        from collections import deque
+                        guard._store[(sym, side)] = deque(ts_list)  # type: ignore[attr-defined]
+                # Strategy state restore hook
+                if hasattr(strategy, 'restore_symbol_state'):
+                    for sym, pos in rs.open_positions.items():
+                        meta = pos.metadata or {}
+                        try:
+                            strategy.restore_symbol_state(sym, meta)  # type: ignore
+                        except Exception:  # pragma: no cover
+                            pass
+                log.info("Resume: restored %d open position(s), %d guard symbol-side entries", len(rs.open_positions), len(rs.guard_timestamps))
+        except Exception as exc:  # pragma: no cover
+            log.warning("Resume failed: %s", exc)
+
     if loop_mode:
         _install_signal_handlers(log)
         log.info("Loop mode start: sleep=%ss max_iterations=%s max_trades=%s cutoff=%s", sleep_seconds, max_iter, max_trades, cutoff)

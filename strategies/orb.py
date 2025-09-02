@@ -247,5 +247,17 @@ class ORBStrategy(Strategy):
     def get_metadata(self, symbol: str) -> Dict[str, float]:  # pragma: no cover - debug convenience
         return dict(self._state.get(symbol, {}))
 
+    # Resume hook -------------------------------------------------------------
+    def restore_symbol_state(self, symbol: str, meta: Dict[str, float]) -> None:  # type: ignore[override]
+        st = self._ensure_symbol_state(symbol)
+        st['entered'] = True
+        st['done'] = True
+        st['opening_range_complete'] = True
+        # Preserve stop / target if provided
+        if 'stop_price' in meta:
+            st['stop_price'] = meta['stop_price']
+        if 'target_price' in meta:
+            st['target_price'] = meta['target_price']
+
 
 __all__ = ["ORBStrategy"]
