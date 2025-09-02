@@ -24,6 +24,7 @@ from core.positions import PositionManager
 from utils.symbol_fetcher import get_symbols
 from utils.trade_logger import TradeLogger
 from utils.best_symbol_selector import select_best_symbol
+from utils.symbol_recommender import build_recommendations, write_symbol_report, select_symbol_from_recommendations
 from resume.state_restore import load_day_state, canonical_params_hash
 
 
@@ -59,6 +60,15 @@ def parse_cli_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--auto-candidates", type=int, help="Max candidate symbols to evaluate (default from env 50)")
     parser.add_argument("--auto-source", type=str, choices=["nifty50", "broker", "combined", "custom"], help="Candidate source override")
     parser.add_argument("--auto-refresh-minutes", type=int, help="Minutes between reselection (0 = select once)")
+    # Capital / risk aware selection + reporting
+    parser.add_argument("--capital", type=float, help="Total deployable capital for sizing / filtering")
+    parser.add_argument("--trade-type", type=str, choices=["intraday", "delivery"], help="Trade type / product style influencing filters")
+    parser.add_argument("--risk-per-trade-pct", type=float, help="Risk per trade percentage (e.g. 1 = 1%")
+    parser.add_argument("--min-liquidity-turnover", type=float, help="Minimum liquidity turnover filter threshold (mock heuristic)")
+    parser.add_argument("--generate-symbol-report", action="store_true", help="Generate symbol recommendation report then exit (unless --run-after-report)")
+    parser.add_argument("--symbol-report-path", type=str, help="Path to write symbol recommendation report CSV")
+    parser.add_argument("--symbol-report-top", type=int, help="Limit top N rows in symbol recommendation report")
+    parser.add_argument("--run-after-report", action="store_true", help="After generating report continue normal run")
     return parser.parse_args(argv)
 
 
@@ -98,6 +108,14 @@ def apply_cli_overrides(base: Settings, args: argparse.Namespace) -> Settings:
         updates["resume_enabled"] = True
     if getattr(args, "resume_strict", False):
         updates["resume_strict"] = True
+    # Capital / risk overrides
+    for fld in ["capital", "trade_type", "risk_per_trade_pct", "min_liquidity_turnover", "symbol_report_path", "symbol_report_top"]:
+        if getattr(args, fld, None) is not None:
+            updates[fld] = getattr(args, fld)
+    if getattr(args, "generate_symbol_report", False):
+        updates["generate_symbol_report"] = True
+    if getattr(args, "run_after_report", False):
+        updates["run_after_report"] = True
     if not updates:
         return base
     return replace(base, **updates).validate()
@@ -356,6 +374,35 @@ def main() -> None:
 
     log.info("Processing %d symbols", len(symbols))
 
+    # Optional symbol recommendation report (may exit early) ------------------
+    if settings.generate_symbol_report:
+        try:
+            # Candidate derivation mirrors auto-select source logic
+            source = settings.auto_select_source
+            if source == 'broker' and hasattr(broker, 'get_symbols'):
+                candidates = list(getattr(broker, 'get_symbols')())  # type: ignore
+            elif source == 'combined' and hasattr(broker, 'get_symbols'):
+                broker_syms = set(getattr(broker, 'get_symbols')())  # type: ignore
+                candidates = list(broker_syms.union(set(symbols)))
+            elif source == 'custom':
+                candidates = list(symbols)
+            else:
+                candidates = list(symbols)
+            candidates = candidates[: settings.auto_select_candidates]
+            recs, diag = build_recommendations(settings, broker, strategy, candidates)
+            write_symbol_report(recs, settings.symbol_report_path, settings.symbol_report_top)
+            log.info("Symbol recommendation report written to %s (rows=%d)", settings.symbol_report_path, min(len(recs), settings.symbol_report_top))
+            if not getattr(settings, 'run_after_report', False):
+                broker.shutdown()
+                return
+        except Exception as exc:  # pragma: no cover
+            log.error("Failed to build symbol report: %s", exc, exc_info=True)
+            if not getattr(settings, 'run_after_report', False):
+                try:
+                    broker.shutdown()
+                finally:
+                    return
+
     # Auto selection (initial) -------------------------------------------------
     last_select_ts: float | None = None
     selected_symbol_meta: dict | None = None
@@ -380,23 +427,43 @@ def main() -> None:
             log.warning("Auto-select: no candidates; retaining original symbols list")
         else:
             candidates = candidates[: settings.auto_select_candidates]
-            chosen, diag = select_best_symbol(settings, broker, strategy, candidates)
-            if chosen:
-                symbols = [chosen]
-                selected_symbol_meta = diag
-                last_select_ts = time.time()
-                top_preview = sorted(diag['scores'].items(), key=lambda kv: kv[1], reverse=True)[:5]
-                log.info(
-                    "Auto-selected symbol=%s score=%.6f source=%s candidates=%d",
-                    chosen,
-                    diag['scores'].get(chosen, float('nan')),
-                    source,
-                    len(candidates),
-                )
-                if top_preview:
-                    log.debug("Top candidates: %s", top_preview)
-            else:
-                log.warning("Auto-select fallback retained first candidate")
+            # If capital provided, use recommender path for selection for richer scoring
+            if settings.capital is not None or settings.min_liquidity_turnover > 0:
+                try:
+                    recs, diag = build_recommendations(settings, broker, strategy, candidates)
+                    chosen = select_symbol_from_recommendations(recs)
+                    if chosen:
+                        symbols = [chosen]
+                        selected_symbol_meta = {"recommendations": [r.to_row() for r in recs]}
+                        last_select_ts = time.time()
+                        log.info(
+                            "Auto-selected (capital-aware) symbol=%s composite=%.6f base=%.6f",
+                            chosen,
+                            next(r.composite_score for r in recs if r.symbol == chosen),
+                            next(r.base_score for r in recs if r.symbol == chosen),
+                        )
+                    else:
+                        log.warning("Capital-aware selection produced no symbol; falling back to heuristic")
+                except Exception as exc:  # pragma: no cover
+                    log.debug("Capital-aware selection error: %s", exc)
+            if len(symbols) != 1:  # fallback to existing heuristic if not chosen
+                chosen, diag = select_best_symbol(settings, broker, strategy, candidates)
+                if chosen:
+                    symbols = [chosen]
+                    selected_symbol_meta = diag
+                    last_select_ts = time.time()
+                    top_preview = sorted(diag['scores'].items(), key=lambda kv: kv[1], reverse=True)[:5]
+                    log.info(
+                        "Auto-selected symbol=%s score=%.6f source=%s candidates=%d",
+                        chosen,
+                        diag['scores'].get(chosen, float('nan')),
+                        source,
+                        len(candidates),
+                    )
+                    if top_preview:
+                        log.debug("Top candidates: %s", top_preview)
+                else:
+                    log.warning("Auto-select fallback retained first candidate")
 
     guard = ExecutionGuard()
     trade_logger = TradeLogger()

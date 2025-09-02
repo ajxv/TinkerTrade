@@ -49,3 +49,4 @@ DEBUG logs: top 5 scores.
 - Sector / liquidity filters.
 - Persisted scoring cache across runs.
 - Adaptive time budgets for large candidate sets.
+- Capital, liquidity & risk-efficiency aware recommendations (see `docs/symbol_recommendations.md`).

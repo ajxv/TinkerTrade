@@ -88,6 +88,17 @@ class Settings:
     # Resume capability
     resume_enabled: bool = _parse_bool(os.getenv("RESUME_ENABLED"), False)
     resume_strict: bool = _parse_bool(os.getenv("RESUME_STRICT"), False)
+    # Capital-aware selection / reporting
+    capital: float | None = (
+        float(os.getenv("CAPITAL")) if os.getenv("CAPITAL") else None
+    )
+    trade_type: str = os.getenv("TRADE_TYPE", "intraday")
+    risk_per_trade_pct: float = float(os.getenv("RISK_PER_TRADE_PCT", "0.01"))
+    min_liquidity_turnover: float = float(os.getenv("MIN_LIQUIDITY_TURNOVER", "0"))
+    generate_symbol_report: bool = _parse_bool(os.getenv("GENERATE_SYMBOL_REPORT"), False)
+    symbol_report_path: str = os.getenv("SYMBOL_REPORT_PATH", "symbol_report.csv")
+    symbol_report_top: int = _parse_int(os.getenv("SYMBOL_REPORT_TOP"), 20)
+    run_after_report: bool = _parse_bool(os.getenv("RUN_AFTER_REPORT"), False)
     # Note: SYMBOLS_FILE environment variable (if set) overrides the path used
     # by utils.symbol_fetcher for custom symbol universes. It is intentionally
     # not stored here since it's primarily an I/O concern and optional.
@@ -144,6 +155,14 @@ class Settings:
             "auto_select_refresh_minutes": self.auto_select_refresh_minutes,
             "resume_enabled": self.resume_enabled,
             "resume_strict": self.resume_strict,
+            "capital": self.capital,
+            "trade_type": self.trade_type,
+            "risk_per_trade_pct": self.risk_per_trade_pct,
+            "min_liquidity_turnover": self.min_liquidity_turnover,
+            "generate_symbol_report": self.generate_symbol_report,
+            "symbol_report_path": self.symbol_report_path,
+            "symbol_report_top": self.symbol_report_top,
+            "run_after_report": self.run_after_report,
             "log_level": self.log_level,
             "log_format": self.log_format,
         }
@@ -195,19 +214,58 @@ class Settings:
 _cached_settings: Settings | None = None
 
 
+def _build_settings_from_env() -> Settings:
+    """Construct a Settings instance from CURRENT environment values.
+
+    This avoids the limitation of dataclass field default evaluation at
+    import time. All environment-dependent fields are re-read here so tests
+    (and power users) can mutate os.environ then call _reset_settings_cache_for_tests().
+    """
+    return Settings(
+        broker_name=os.getenv("BROKER", "angelone"),
+        strategy_name=os.getenv("STRATEGY", "macd"),
+        simulation=_parse_bool(os.getenv("SIMULATION"), True),
+        symbols_source=os.getenv("SYMBOLS_SOURCE", "nifty50"),
+        candle_interval=os.getenv("CANDLE_INTERVAL", "5m"),
+        candle_limit=_parse_int(os.getenv("CANDLE_LIMIT"), 150),
+        order_quantity=_parse_int(os.getenv("ORDER_QUANTITY"), 1),
+        timezone=os.getenv("TIMEZONE", "Asia/Kolkata"),
+        order_product=os.getenv("ORDER_PRODUCT", "CNC").upper(),
+        enable_stop_exit=_parse_bool(os.getenv("ENABLE_STOP_EXIT"), True),
+        enable_target_exit=_parse_bool(os.getenv("ENABLE_TARGET_EXIT"), True),
+        auto_squareoff_cutoff=os.getenv("AUTO_SQUAREOFF_CUTOFF"),
+        auto_select_symbol=_parse_bool(os.getenv("AUTO_SELECT_SYMBOL"), False),
+        auto_select_candidates=_parse_int(os.getenv("AUTO_SELECT_CANDIDATES"), 50),
+        auto_select_source=os.getenv("AUTO_SELECT_SOURCE", "nifty50"),
+        auto_select_refresh_minutes=_parse_int(os.getenv("AUTO_SELECT_REFRESH_MINUTES"), 0),
+        resume_enabled=_parse_bool(os.getenv("RESUME_ENABLED"), False),
+        resume_strict=_parse_bool(os.getenv("RESUME_STRICT"), False),
+        capital=(float(os.getenv("CAPITAL")) if os.getenv("CAPITAL") else None),
+        trade_type=os.getenv("TRADE_TYPE", "intraday"),
+        risk_per_trade_pct=float(os.getenv("RISK_PER_TRADE_PCT", "0.01")),
+        min_liquidity_turnover=float(os.getenv("MIN_LIQUIDITY_TURNOVER", "0")),
+        generate_symbol_report=_parse_bool(os.getenv("GENERATE_SYMBOL_REPORT"), False),
+        symbol_report_path=os.getenv("SYMBOL_REPORT_PATH", "symbol_report.csv"),
+        symbol_report_top=_parse_int(os.getenv("SYMBOL_REPORT_TOP"), 20),
+        run_after_report=_parse_bool(os.getenv("RUN_AFTER_REPORT"), False),
+        strategy_params_raw=os.getenv("STRATEGY_PARAMS", ""),
+        log_level=os.getenv("LOG_LEVEL", "INFO"),
+        log_format=os.getenv("LOG_FORMAT", "text"),
+        angelone_api_key=os.getenv("ANGELONE_API_KEY"),
+        angelone_client_id=os.getenv("ANGELONE_CLIENT_ID"),
+        angelone_client_secret=os.getenv("ANGELONE_CLIENT_SECRET"),
+        angelone_pin=os.getenv("ANGELONE_PIN"),
+    ).validate()
+
+
 def get_settings() -> Settings:
     """Return a cached, validated :class:`Settings` instance.
 
-    The first invocation constructs and validates; subsequent calls reuse the
-    same object to avoid repeated environment parsing.
+    Cache may be reset in tests via _reset_settings_cache_for_tests.
     """
     global _cached_settings
     if _cached_settings is None:
-        # Re-evaluate dynamic fields that users may toggle between test runs
-        # after module import (notably ORDER_PRODUCT) by passing explicitly.
-        _cached_settings = Settings(
-            order_product=os.getenv("ORDER_PRODUCT", "CNC").upper()
-        ).validate()
+        _cached_settings = _build_settings_from_env()
     return _cached_settings
 
 
