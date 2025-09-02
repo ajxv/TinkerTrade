@@ -17,9 +17,8 @@ AUTO_SELECT_SYMBOL=true
 | Name | CLI | ENV | Default | Description |
 |------|-----|-----|---------|-------------|
 | Enable | --auto-select-symbol | AUTO_SELECT_SYMBOL | false | Turn feature on |
-| Candidates | --auto-candidates N | AUTO_SELECT_CANDIDATES | 50 | Max symbols to score |
+| Candidates | --auto-candidates N | AUTO_SELECT_CANDIDATES | 50 | Max symbols to score (one-time) |
 | Source | --auto-source src | AUTO_SELECT_SOURCE | nifty50 | Candidate universe (nifty50|broker|combined|custom) |
-| Refresh Minutes | --auto-refresh-minutes M | AUTO_SELECT_REFRESH_MINUTES | 0 | Reselect interval (0 = once) |
 
 ## Strategy Hook
 If a loaded strategy implements:
@@ -38,11 +37,11 @@ Symbols lacking sufficient history are skipped. If all scores missing, first can
 
 ## Safety Rules
 - Only one symbol traded; existing multi-symbol workflows unchanged when feature off.
-- No symbol switching while a position is open (prevents orphaned risk). Reselection waits until all positions are flat. A DEBUG log is emitted when a refresh is skipped.
+- No symbol switching logic needed after start (selection is single-run). To change symbols, restart the bot.
 
 ## Diagnostics
-INFO logs: chosen symbol, score, candidate count.
-DEBUG logs: top 5 scores.
+INFO log: chosen symbol (one-time), score, candidate count.
+DEBUG log (if enabled): top 5 scores.
 
 ## Limitations / Future Ideas
 - Multi-symbol ranking & allocation sizing.
@@ -50,3 +49,4 @@ DEBUG logs: top 5 scores.
 - Persisted scoring cache across runs.
 - Adaptive time budgets for large candidate sets.
 - Capital, liquidity & risk-efficiency aware recommendations (see `docs/symbol_recommendations.md`).
+- Optional future reintroduce refresh with strict risk-aware rotation.

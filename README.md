@@ -11,7 +11,7 @@ Core Highlights
 - Strategy params via `STRATEGY_PARAMS` (key=value, comma separated).
 - CSV trade log (appends simulated & future live fills).
 - Early exit management layer (positions, stop/target evaluation, auto square-off cutoff).
- - Optional dynamic single-symbol auto-selection (heuristics per strategy; no switching while a position is open).
+ - Optional dynamic single-symbol auto-selection (one-time at startup; restart to change symbol).
  - Capital-aware symbol recommendations & CSV report (liquidity / risk efficiency bonuses).
  - Same-day resume (rebuild open positions & guard state from trade log).
 

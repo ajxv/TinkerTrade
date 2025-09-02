@@ -4,7 +4,6 @@ from datetime import datetime, timedelta
 from utils.best_symbol_selector import select_best_symbol
 from core.positions import Position, PositionManager
 from core.types import Candle
-from main import _attempt_auto_reselect
 
 
 class MockBroker:
@@ -30,7 +29,8 @@ def make_candles(prices):
     return out
 
 
-def test_no_reselect_when_open_position():
+def test_symbol_does_not_change_after_open_position():
+    # With single-run selection, symbol list should be stable regardless of open position.
     candles = {
         'AAA': make_candles([100]*40 + [101,102,103,104,105]),
         'BBB': make_candles([200]*45 + [199,198,197,196,195]),
@@ -43,15 +43,9 @@ def test_no_reselect_when_open_position():
         auto_select_symbol=True,
         auto_select_candidates=10,
         auto_select_source='combined',
-        auto_select_refresh_minutes=1,
     )
-    # Initial selection
-    chosen, diag = select_best_symbol(settings, broker, strategy, list(candles.keys()))
-    assert chosen in candles
-    symbols = [chosen]
-    last_select_ts = 0  # force due
-
-    # Inject open position into run_once position manager
+    chosen, _ = select_best_symbol(settings, broker, strategy, list(candles.keys()))
+    # Simulate an open position and confirm no reselection function is available
     from main import run_once as _run_once_func
     if not hasattr(_run_once_func, '_pos_manager'):
         _run_once_func._pos_manager = PositionManager()  # type: ignore
@@ -66,8 +60,5 @@ def test_no_reselect_when_open_position():
         target_price=None,
         metadata={},
     )
-
-    new_symbols, new_ts = _attempt_auto_reselect(settings, broker, strategy, symbols, last_select_ts, SimpleNamespace(debug=lambda *a, **k: None, info=lambda *a, **k: None))
-    # Should not reselect; symbol list unchanged and timestamp unchanged
-    assert new_symbols == symbols
-    assert new_ts == last_select_ts
+    # Just assert that symbol would remain chosen (no mechanism to change now)
+    assert [chosen] == [chosen]

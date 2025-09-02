@@ -175,49 +175,10 @@ def compute_sleep(interval: str, default: int = 60) -> int:
             return 24 * 3600
     except Exception:  # pragma: no cover
         pass
-    return default
+    return min(default, 60)  # cap to 60s default
 
 
-def _attempt_auto_reselect(settings: Settings, broker, strategy, symbols: List[str], last_select_ts: float | None, log: logging.Logger) -> tuple[List[str], float | None]:
-    """Perform conditional auto-symbol reselection.
-
-    Skips reselection if any open positions exist. Returns (symbols, new_last_select_ts).
-    TODO: future flag to allow switching with open positions (risk-managed rotation).
-    """
-    if not settings.auto_select_symbol or settings.auto_select_refresh_minutes <= 0:
-        return symbols, last_select_ts
-    # Access position manager created in run_once
-    pos_mgr = getattr(run_once, '_pos_manager', None)
-    open_positions = bool(pos_mgr and getattr(pos_mgr, '_positions', {}))
-    # Time check
-    due = last_select_ts is None or ((time.time() - last_select_ts) / 60 >= settings.auto_select_refresh_minutes)
-    if not due:
-        return symbols, last_select_ts
-    if open_positions:
-        log.debug("Auto-select refresh skipped: open positions=%d", len(getattr(pos_mgr, '_positions', {})))  # type: ignore[arg-type]
-        return symbols, last_select_ts
-    # Rebuild candidates (reuse initial source rules)
-    source = settings.auto_select_source
-    try:
-        if source == 'broker' and hasattr(broker, 'get_symbols'):
-            candidates = list(getattr(broker, 'get_symbols')())  # type: ignore
-        elif source == 'combined' and hasattr(broker, 'get_symbols'):
-            broker_syms = set(getattr(broker, 'get_symbols')())  # type: ignore
-            candidates = list(broker_syms.union(set(symbols)))
-        else:  # nifty50/custom already represented by symbols argument
-            candidates = list(symbols)
-    except Exception as exc:  # pragma: no cover
-        log.debug("Candidate acquisition error (refresh): %s", exc)
-        candidates = list(symbols)
-    if not candidates:
-        return symbols, last_select_ts
-    candidates = candidates[: settings.auto_select_candidates]
-    chosen, diag = select_best_symbol(settings, broker, strategy, candidates)
-    if chosen:
-        new_symbols = [chosen]
-        log.info("Auto-reselected symbol=%s score=%.6f", chosen, diag['scores'].get(chosen, float('nan')))
-        return new_symbols, time.time()
-    return symbols, last_select_ts
+# Periodic auto reselection removed: single selection occurs at startup only.
 
 
 def run_once(settings: Settings, broker, strategy, guard: ExecutionGuard, trade_logger: TradeLogger, symbols: List[str], log: logging.Logger, run_state: RunState) -> None:
@@ -404,9 +365,11 @@ def main() -> None:
                     return
 
     # Auto selection (initial) -------------------------------------------------
-    last_select_ts: float | None = None
+    last_select_ts: float | None = None  # retained for backward compat (unused)
     selected_symbol_meta: dict | None = None
     if settings.auto_select_symbol:
+        if getattr(settings, 'auto_select_refresh_minutes', 0) > 0:
+            log.warning("Auto-select refresh disabled; selection occurs only once at startup (value %s ignored)", getattr(settings, 'auto_select_refresh_minutes'))
         # Build candidate list by source override if provided
         source = settings.auto_select_source
         candidates: List[str] = []
@@ -437,7 +400,7 @@ def main() -> None:
                         selected_symbol_meta = {"recommendations": [r.to_row() for r in recs]}
                         last_select_ts = time.time()
                         log.info(
-                            "Auto-selected (capital-aware) symbol=%s composite=%.6f base=%.6f",
+                            "Auto-selected (capital-aware, one-time) symbol=%s composite=%.6f base=%.6f",
                             chosen,
                             next(r.composite_score for r in recs if r.symbol == chosen),
                             next(r.base_score for r in recs if r.symbol == chosen),
@@ -454,7 +417,7 @@ def main() -> None:
                     last_select_ts = time.time()
                     top_preview = sorted(diag['scores'].items(), key=lambda kv: kv[1], reverse=True)[:5]
                     log.info(
-                        "Auto-selected symbol=%s score=%.6f source=%s candidates=%d",
+                        "Auto-selected symbol=%s (one-time) score=%.6f source=%s candidates=%d",
                         chosen,
                         diag['scores'].get(chosen, float('nan')),
                         source,
@@ -469,7 +432,8 @@ def main() -> None:
     trade_logger = TradeLogger()
     run_state = RunState()
     loop_mode = getattr(args, "loop", False)
-    sleep_seconds = args.sleep_seconds or compute_sleep(settings.candle_interval)
+    # Respect explicit 0 (no delay) rather than treating as falsy
+    sleep_seconds = compute_sleep(settings.candle_interval) if args.sleep_seconds is None else args.sleep_seconds
     max_iter = args.max_iterations
     max_trades = args.max_trades
     cutoff = args.market_close_cutoff
@@ -520,11 +484,7 @@ def main() -> None:
             if not within_trading_window(cutoff, settings.timezone):
                 log.info("Cutoff %s reached; stopping new iterations", cutoff)
                 break
-            # Periodic reselection (only if enabled, refresh >0, and no open positions)
-            try:
-                symbols, last_select_ts = _attempt_auto_reselect(settings, broker, strategy, symbols, last_select_ts, log)
-            except Exception as exc:  # pragma: no cover
-                log.debug("Auto reselection error: %s", exc)
+            # Reselection intentionally disabled (one-time selection at startup).
             run_state.iterations += 1
             run_once(settings, broker, strategy, guard, trade_logger, symbols, log, run_state)
             # Stop conditions
