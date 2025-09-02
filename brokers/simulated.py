@@ -130,7 +130,9 @@ class SimulatedBroker(Broker):
             "filled_price": None,  # Price discovery not modeled yet
             "simulate": simulate,
             "timestamp": datetime.now(timezone.utc).isoformat(),
-        }
+                "product": order_request.product,
+                "role": getattr(order_request, 'role', 'entry'),
+            }
 
     # --- Market State --------------------------------------------------------
     def is_market_open(self) -> bool:

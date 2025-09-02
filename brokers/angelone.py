@@ -18,6 +18,7 @@ import uuid
 
 from core.broker_interface import Broker
 from core.types import Candle, OrderRequest
+from core.positions import Position
 
 logger = logging.getLogger(__name__)
 
@@ -311,6 +312,21 @@ class AngelOneBroker(Broker):
             raise
         except Exception as exc:  # pragma: no cover
             raise OrderPlacementError(f"Order placement failed: {exc}") from exc
+
+    # --- Position Management (optional) -------------------------------------
+    def square_off(self, position: Position, simulate: bool = True) -> dict:
+        """Close an open position via opposite market order.
+
+        Parameters
+        ----------
+        position : Position
+            Position to close.
+        simulate : bool
+            If True, use simulation path even if broker live.
+        """
+        side = 'sell' if position.side == 'buy' else 'buy'
+        req = OrderRequest(symbol=position.symbol, side=side, quantity=position.quantity, order_type='market', product='MIS' if not simulate else 'CNC', role='exit')
+        return self.place_order(req, simulate=simulate or self.simulation)
 
     # --- Market State --------------------------------------------------------
     def is_market_open(self) -> bool:

@@ -76,6 +76,10 @@ class Settings:
     # Order product (e.g., CNC for delivery, MIS for intraday). Default CNC is
     # safest. Brokers ignoring this will treat as no-op.
     order_product: str = os.getenv("ORDER_PRODUCT", "CNC").upper()
+    # Exit management toggles
+    enable_stop_exit: bool = _parse_bool(os.getenv("ENABLE_STOP_EXIT"), True)
+    enable_target_exit: bool = _parse_bool(os.getenv("ENABLE_TARGET_EXIT"), True)
+    auto_squareoff_cutoff: str | None = os.getenv("AUTO_SQUAREOFF_CUTOFF")
     # Note: SYMBOLS_FILE environment variable (if set) overrides the path used
     # by utils.symbol_fetcher for custom symbol universes. It is intentionally
     # not stored here since it's primarily an I/O concern and optional.
@@ -123,6 +127,9 @@ class Settings:
             "order_quantity": self.order_quantity,
             "timezone": self.timezone,
             "order_product": self.order_product,
+            "enable_stop_exit": self.enable_stop_exit,
+            "enable_target_exit": self.enable_target_exit,
+            "auto_squareoff_cutoff": self.auto_squareoff_cutoff,
             "log_level": self.log_level,
             "log_format": self.log_format,
         }

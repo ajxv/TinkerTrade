@@ -20,6 +20,7 @@ from logging_config import setup_logging
 from core.loader import load_broker, load_strategy
 from core.types import OrderRequest, Candle
 from core.execution_guard import ExecutionGuard
+from core.positions import PositionManager
 from utils.symbol_fetcher import get_symbols
 from utils.trade_logger import TradeLogger
 
@@ -147,6 +148,10 @@ def run_once(settings: Settings, broker, strategy, guard: ExecutionGuard, trade_
     limit = settings.candle_limit
     quantity = settings.order_quantity
     product = getattr(settings, "order_product", "CNC")
+    # Position manager attached to strategy for now (singleton pattern per run)
+    if not hasattr(run_once, '_pos_manager'):
+        run_once._pos_manager = PositionManager()  # type: ignore[attr-defined]
+    pos_mgr: PositionManager = run_once._pos_manager  # type: ignore[attr-defined]
     for sym in symbols:
         if STOP_EVENT_SET:
             break
@@ -164,6 +169,31 @@ def run_once(settings: Settings, broker, strategy, guard: ExecutionGuard, trade_
                     strategy._accepts_symbol = 'symbol' in inspect.signature(strategy.generate_signal).parameters  # type: ignore[attr-defined]
                 except Exception:  # pragma: no cover - defensive
                     strategy._accepts_symbol = False  # type: ignore[attr-defined]
+            position = pos_mgr.get(sym)
+            exit_signal = None
+            if position and hasattr(strategy, 'generate_exit'):
+                try:
+                    exit_signal = strategy.generate_exit(candles, symbol=sym, position=position)  # type: ignore[arg-type]
+                except Exception as exc:  # pragma: no cover
+                    log.debug("Exit evaluation error %s: %s", sym, exc)
+            if exit_signal == 'exit':
+                # Exit immediately (bypass guard restrictions for safety)
+                exit_req = OrderRequest(symbol=sym, side=('sell' if position.side == 'buy' else 'buy'), quantity=position.quantity, order_type='market', product=product, role='exit')  # type: ignore
+                try:
+                    resp = broker.place_order(exit_req, simulate=settings.simulation)
+                    # Assume fill at last close for PnL
+                    exit_price = candles[-1].close
+                    closed = pos_mgr.close(sym, exit_price, position.exit_reason or 'TARGET/STOP')
+                    pnl = 0.0
+                    if closed and closed.exit_price is not None:
+                        pnl = closed.realized_pnl() or 0.0
+                    trade_logger.log_exit(resp, strategy.name, pnl, closed.exit_reason or 'EXIT', stop_hit=False, target_hit=False, context={"bar_close": candles[-1].close})  # type: ignore
+                except Exception as exc:  # pragma: no cover
+                    log.error("Exit order failed %s: %s", sym, exc)
+                continue
+            # No open position -> evaluate entry
+            if position:
+                continue  # position open but no exit condition -> hold
             if getattr(strategy, '_accepts_symbol', False):  # type: ignore[attr-defined]
                 signal_side = strategy.generate_signal(candles, symbol=sym)  # type: ignore[arg-type]
             else:
@@ -172,16 +202,41 @@ def run_once(settings: Settings, broker, strategy, guard: ExecutionGuard, trade_
             if signal_side in ("buy", "sell"):
                 bar_ts = candles[-1].timestamp
                 if guard.allow(signal_side, sym, bar_ts):
-                    order_req = OrderRequest(symbol=sym, side=signal_side, quantity=quantity, order_type="market", product=product)
+                    order_req = OrderRequest(symbol=sym, side=signal_side, quantity=quantity, order_type="market", product=product, role='entry')
                     try:
                         resp = broker.place_order(order_req, simulate=settings.simulation)
                         guard.record(signal_side, sym, bar_ts)
-                        trade_logger.log(resp, extra_fields={"strategy": strategy.name, "signal_bar": bar_ts.isoformat()})
+                        trade_logger.log_entry(resp, strategy.name, {"signal_bar": bar_ts.isoformat()})
+                        # Track position (assume fill at last close if price unknown)
+                        entry_price = candles[-1].close
+                        stop_p = getattr(strategy, 'get_metadata', lambda s: {}) (sym).get('stop_price') if hasattr(strategy, 'get_metadata') else None  # type: ignore
+                        target_p = getattr(strategy, 'get_metadata', lambda s: {}) (sym).get('target_price') if hasattr(strategy, 'get_metadata') else None  # type: ignore
+                        pos_mgr.create(sym, signal_side, quantity, entry_price, stop_p, target_p, metadata={"strategy": strategy.name})
                         run_state.trades += 1
                     except Exception as order_exc:  # pragma: no cover - transient order failures
                         log.error("Order placement failed for %s: %s", sym, order_exc, exc_info=True)
         except Exception as sym_exc:  # pragma: no cover - per symbol isolation
             log.warning("Error processing symbol %s: %s", sym, sym_exc, exc_info=True)
+    # Auto square-off after processing all symbols if cutoff configured
+    cutoff = getattr(settings, 'auto_squareoff_cutoff', None)
+    if cutoff:
+        try:
+            hh, mm = cutoff.split(':')
+            tz = ZoneInfo(settings.timezone)
+            now = datetime.now(tz)
+            limit = now.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
+            if now >= limit:
+                for sym, pos in list(pos_mgr._positions.items()):  # type: ignore[attr-defined]
+                    exit_req = OrderRequest(symbol=sym, side=('sell' if pos.side == 'buy' else 'buy'), quantity=pos.quantity, order_type='market', product=product, role='exit')
+                    try:
+                        resp = broker.place_order(exit_req, simulate=settings.simulation)
+                        closed = pos_mgr.close(sym, candles[-1].close if 'candles' in locals() and candles else None, 'SQUARE_OFF')
+                        pnl = closed.realized_pnl() if closed and closed.exit_price else 0.0
+                        trade_logger.log_exit(resp, getattr(strategy, 'name', 'strategy'), pnl, 'SQUARE_OFF', stop_hit=False, target_hit=False, context={"reason": "auto_cutoff"})
+                    except Exception as exc:  # pragma: no cover
+                        log.error("Square-off failed %s: %s", sym, exc)
+        except Exception as exc:  # pragma: no cover
+            log.debug("Auto square-off evaluation error: %s", exc)
 
 
 LAST_RUN_STATE: Optional[RunState] = None  # test visibility

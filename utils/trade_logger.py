@@ -29,6 +29,10 @@ CSV_HEADERS = [
     "quantity",
     "price",
     "product",
+    "role",
+    "pnl",
+    "stop_hit",
+    "target_hit",
     "simulate",
     "signal_context",
 ]
@@ -51,6 +55,35 @@ class TradeLogger:
             with self._file_path.open("w", newline="") as f:
                 writer = csv.writer(f)
                 writer.writerow(CSV_HEADERS)
+
+    def _ensure_header(self) -> None:
+        if not self._file_path.exists():  # already handled in __post_init__
+            return
+        # Check header columns; if legacy file missing new cols, rewrite header (append-only risk minimal early stage)
+        try:
+            with self._file_path.open("r", newline="") as f:
+                r = csv.reader(f)
+                header = next(r, None)
+        except Exception:
+            header = None
+        if header and set(CSV_HEADERS).issubset(header):
+            return
+        # Rewrite header by creating a temp file then replacing.
+        rows: list[list[str]] = []
+        if header:
+            try:
+                with self._file_path.open("r", newline="") as f:
+                    rows = list(csv.reader(f))[1:]
+            except Exception:
+                rows = []
+        with self._file_path.open("w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(CSV_HEADERS)
+            for row in rows:
+                # Pad legacy rows with blanks for new columns (role,pnl,stop_hit,target_hit)
+                while len(row) < len(CSV_HEADERS):
+                    row.insert(8, "")  # crude insert near new fields
+                w.writerow(row)
 
     def log(self, order: Dict[str, Any], extra_fields: Dict[str, Any] | None = None) -> None:
         """Append a trade row.
@@ -75,13 +108,35 @@ class TradeLogger:
             "quantity": order.get("quantity"),
             "price": price,
             "product": order.get("product", row_ctx.get("product", "CNC")),
+            "role": order.get("role", row_ctx.get("role", "entry")),
+            "pnl": row_ctx.get("pnl", ""),
+            "stop_hit": row_ctx.get("stop_hit", ""),
+            "target_hit": row_ctx.get("target_hit", ""),
             "simulate": order.get("simulate", True),
             "signal_context": json.dumps(row_ctx.get("signal_context", {}), separators=(",", ":")),
         }
         with self._lock:
+            self._ensure_header()
             with self._file_path.open("a", newline="") as f:
                 writer = csv.DictWriter(f, fieldnames=CSV_HEADERS)
                 writer.writerow(record)
+
+    # Convenience wrappers -------------------------------------------------
+    def log_entry(self, order: Dict[str, Any], strategy: str, context: Dict[str, Any] | None = None) -> None:
+        ctx = {"strategy": strategy, "role": "ENTRY", "signal_context": context or {}}
+        self.log(order, ctx)
+
+    def log_exit(self, order: Dict[str, Any], strategy: str, pnl: float, reason: str, stop_hit: bool, target_hit: bool, context: Dict[str, Any] | None = None) -> None:
+        ctx = {
+            "strategy": strategy,
+            "role": "EXIT",
+            "pnl": f"{pnl:.4f}",
+            "stop_hit": str(stop_hit),
+            "target_hit": str(target_hit),
+            "signal_context": context or {},
+            "exit_reason": reason,
+        }
+        self.log(order, ctx)
 
 
 __all__ = ["TradeLogger"]

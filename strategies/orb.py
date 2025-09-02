@@ -208,6 +208,37 @@ class ORBStrategy(Strategy):
             return breakout
         return "hold"
 
+    # Optional exit evaluation -------------------------------------------------
+    def generate_exit(self, candles: List[Candle], symbol: Optional[str], position) -> str:  # type: ignore[override]
+        """Return 'exit' or 'hold' based on stop/target for existing position.
+
+        Parameters
+        ----------
+        candles : List[Candle]
+            Recent candles (includes latest close).
+        symbol : str | None
+            Symbol identifier.
+        position : Position-like (duck typed)
+            Object with entry_price, stop_price, target_price, side.
+        """
+        if not candles:
+            return "hold"
+        last_close = candles[-1].close
+        stop_price = getattr(position, 'stop_price', None)
+        target_price = getattr(position, 'target_price', None)
+        side = getattr(position, 'side', 'buy')
+        if side == 'buy':
+            if stop_price is not None and last_close <= stop_price:
+                return 'exit'
+            if target_price is not None and last_close >= target_price:
+                return 'exit'
+        else:  # short
+            if stop_price is not None and last_close >= stop_price:
+                return 'exit'
+            if target_price is not None and last_close <= target_price:
+                return 'exit'
+        return 'hold'
+
     # Optional daily reset (not wired automatically yet)
     def reset_daily(self, current_date: date) -> None:  # pragma: no cover - simple
         self._state.clear()

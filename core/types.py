@@ -82,6 +82,8 @@ class OrderRequest:
     # Angel One this maps to CNC (delivery) or MIS (intraday). Defaulting to
     # CNC is the safest (no auto-squareoff risk). Other brokers may ignore.
     product: str = "CNC"
+    # role designates intent (entry vs exit) for logging/analytics; brokers ignore.
+    role: str = "entry"
 
     def validate_basic(self) -> None:
         """Perform simple sanity checks; raise ValueError on failure."""
@@ -100,6 +102,7 @@ class OrderRequest:
             "price": self.price,
             "time_in_force": self.time_in_force,
             "product": self.product,
+            "role": self.role,
         }
 
 

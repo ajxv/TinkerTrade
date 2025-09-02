@@ -10,6 +10,7 @@ Core Highlights
 - Deterministic simulated broker for safe iteration.
 - Strategy params via `STRATEGY_PARAMS` (key=value, comma separated).
 - CSV trade log (appends simulated & future live fills).
+- Early exit management layer (positions, stop/target evaluation, auto square-off cutoff).
 
 Roadmap (abridged)
 ------------------
@@ -62,6 +63,9 @@ Environment variables (common):
 | CANDLE_LIMIT | History bars (>50) | 150 |
 | ORDER_QUANTITY | Size per order | 1 |
 | ORDER_PRODUCT | CNC (delivery) / MIS (intraday) | CNC |
+| ENABLE_STOP_EXIT | Enable stop-loss exits | true |
+| ENABLE_TARGET_EXIT | Enable target exits | true |
+| AUTO_SQUAREOFF_CUTOFF | Force exit open positions at HH:MM | (unset) |
 | STRATEGY_PARAMS | k=v pairs | (empty) |
 | LOG_LEVEL | INFO / DEBUG | INFO |
 
@@ -72,6 +76,7 @@ Docs Index
 - Broker: see `docs/brokers/ANGELONE.md`
 - Strategy (MACD example): `docs/strategies/MACD.md`
  - Strategy (ORB breakout): `docs/strategies/ORB.md`
+ - Exits overview: `docs/exits.md`
 
 Continuous / Bot Mode
 ---------------------
