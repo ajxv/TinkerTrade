@@ -11,6 +11,7 @@ Core Highlights
 - Strategy params via `STRATEGY_PARAMS` (key=value, comma separated).
 - CSV trade log (appends simulated & future live fills).
 - Early exit management layer (positions, stop/target evaluation, auto square-off cutoff).
+ - Optional dynamic single-symbol auto-selection (scoring heuristics per strategy; no switching while a position is open).
 
 Roadmap (abridged)
 ------------------
@@ -77,6 +78,7 @@ Docs Index
 - Strategy (MACD example): `docs/strategies/MACD.md`
  - Strategy (ORB breakout): `docs/strategies/ORB.md`
  - Exits overview: `docs/exits.md`
+ - Dynamic symbol selection: `docs/best_symbol_selection.md`
 
 Continuous / Bot Mode
 ---------------------

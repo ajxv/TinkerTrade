@@ -80,6 +80,11 @@ class Settings:
     enable_stop_exit: bool = _parse_bool(os.getenv("ENABLE_STOP_EXIT"), True)
     enable_target_exit: bool = _parse_bool(os.getenv("ENABLE_TARGET_EXIT"), True)
     auto_squareoff_cutoff: str | None = os.getenv("AUTO_SQUAREOFF_CUTOFF")
+    # Auto symbol selection toggles
+    auto_select_symbol: bool = _parse_bool(os.getenv("AUTO_SELECT_SYMBOL"), False)
+    auto_select_candidates: int = _parse_int(os.getenv("AUTO_SELECT_CANDIDATES"), 50)
+    auto_select_source: str = os.getenv("AUTO_SELECT_SOURCE", "nifty50")
+    auto_select_refresh_minutes: int = _parse_int(os.getenv("AUTO_SELECT_REFRESH_MINUTES"), 0)
     # Note: SYMBOLS_FILE environment variable (if set) overrides the path used
     # by utils.symbol_fetcher for custom symbol universes. It is intentionally
     # not stored here since it's primarily an I/O concern and optional.
@@ -130,6 +135,10 @@ class Settings:
             "enable_stop_exit": self.enable_stop_exit,
             "enable_target_exit": self.enable_target_exit,
             "auto_squareoff_cutoff": self.auto_squareoff_cutoff,
+            "auto_select_symbol": self.auto_select_symbol,
+            "auto_select_candidates": self.auto_select_candidates,
+            "auto_select_source": self.auto_select_source,
+            "auto_select_refresh_minutes": self.auto_select_refresh_minutes,
             "log_level": self.log_level,
             "log_format": self.log_format,
         }
