@@ -157,7 +157,17 @@ def run_once(settings: Settings, broker, strategy, guard: ExecutionGuard, trade_
                 continue
             if candles and not isinstance(candles[0], Candle):  # defensive
                 continue
-            signal_side = strategy.generate_signal(candles)
+            # Determine once per run_once if not already cached
+            if not hasattr(strategy, '_accepts_symbol'):
+                try:
+                    import inspect
+                    strategy._accepts_symbol = 'symbol' in inspect.signature(strategy.generate_signal).parameters  # type: ignore[attr-defined]
+                except Exception:  # pragma: no cover - defensive
+                    strategy._accepts_symbol = False  # type: ignore[attr-defined]
+            if getattr(strategy, '_accepts_symbol', False):  # type: ignore[attr-defined]
+                signal_side = strategy.generate_signal(candles, symbol=sym)  # type: ignore[arg-type]
+            else:
+                signal_side = strategy.generate_signal(candles)  # type: ignore[arg-type]
             log.info("Symbol=%s signal=%s close=%.4f", sym, signal_side, candles[-1].close)
             if signal_side in ("buy", "sell"):
                 bar_ts = candles[-1].timestamp

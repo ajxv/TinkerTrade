@@ -71,6 +71,7 @@ Docs Index
 ----------
 - Broker: see `docs/brokers/ANGELONE.md`
 - Strategy (MACD example): `docs/strategies/MACD.md`
+ - Strategy (ORB breakout): `docs/strategies/ORB.md`
 
 Continuous / Bot Mode
 ---------------------
@@ -105,7 +106,7 @@ Graceful stop: Ctrl+C triggers shutdown after current iteration.
 Extending
 ---------
 Add a broker: implement `Broker` interface methods (`name`, `authenticate`, `get_symbols`, `fetch_candles`, `place_order`, etc.).
-Add a strategy: subclass `Strategy` and implement `generate_signal` plus `warmup_period`.
+Add a strategy: subclass `Strategy` and implement `generate_signal` plus `warmup_period` (examples: MACD crossover, ORB breakout, RSI).
 
 Simulation vs Live
 ------------------
