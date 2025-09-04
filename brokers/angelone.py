@@ -1,7 +1,10 @@
 """Angel One broker adapter (simulation first, minimal live auth).
 
-Auth precedence (highest first): TOTP+MPIN > TOTP+password (legacy) > PIN.
-Simulation short-circuits auth. Supports automatic instrument JSON download.
+MPIN-only authentication: MPIN (+ optional TOTP) is the sole supported live
+login path. Any provided password or PIN credentials are ignored. If a direct
+MPIN method is absent in the SDK, an injection fallback treats the MPIN as the
+password parameter in the legacy `generateSession` call. Simulation mode still
+short-circuits auth. Instrument list can auto-download when absent.
 """
 
 from __future__ import annotations
@@ -15,6 +18,9 @@ from io import BytesIO
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional, Tuple, Callable, Any
 import uuid
+from collections import deque
+import threading
+import random
 
 from core.broker_interface import Broker
 from core.types import Candle, OrderRequest
@@ -53,6 +59,10 @@ def _retry(
                 try:
                     return fn(*args, **kwargs)
                 except exc_types as e:  # pragma: no cover
+                    # Do not retry rate limit errors; propagate immediately
+                    from brokers.angelone import RateLimitError as _RLE  # local import avoids circular issues
+                    if isinstance(e, _RLE):
+                        raise
                     if attempt == attempts:
                         logger.error("%s failed after %d attempts: %s", fn.__name__, attempts, e)
                         raise
@@ -97,10 +107,22 @@ class AngelOneBroker(Broker):
         self._instrument_ttl = timedelta(hours=6)
         self._interval_map: Dict[str, str] = {"1m": "ONE_MINUTE","3m": "THREE_MINUTE","5m": "FIVE_MINUTE","10m": "TEN_MINUTE","15m": "FIFTEEN_MINUTE","30m": "THIRTY_MINUTE","1h": "ONE_HOUR","1d": "ONE_DAY"}
         if self.instruments_file and os.path.exists(self.instruments_file):
-            try: self._load_instruments(self.instruments_file)
-            except Exception as e: logger.warning("Instrument load failed (%s): %s", self.instruments_file, e)  # pragma: no cover
-        self.instruments_url = os.getenv("ANGELONE_INSTRUMENTS_URL","https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json")
+            try:
+                self._load_instruments(self.instruments_file)
+            except Exception as e:  # pragma: no cover
+                logger.warning("Instrument load failed (%s): %s", self.instruments_file, e)
+        self.instruments_url = os.getenv(
+            "ANGELONE_INSTRUMENTS_URL",
+            "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json",
+        )
         self._json_download_attempted = False
+        # Rate limiting / caching (historical candles)
+        self._last_hist_call = None  # last historical request time
+        self._rate_limit_cooldown_until = None  # cooldown end time if rate-limited
+        self._hist_cache = {}  # (symbol, interval) -> (minute_bucket_start_utc, candles)
+        # Rate limiting / budgeting
+        self._hist_call_times = deque()  # deque[datetime] of historical API call timestamps
+        self._hist_rate_lock = threading.Lock()
 
     # --- Identity & Lifecycle -------------------------------------------------
     def name(self) -> str:  # pragma: no cover
@@ -113,6 +135,9 @@ class AngelOneBroker(Broker):
             self._authenticated = True
             logger.info("AngelOne authentication skipped (simulation)")
             return
+        logger.debug(
+            "AngelOne authenticate start simulation=%s api_key=%s client_id=%s", self.simulation, bool(self.api_key), bool(self.client_id)
+        )
         # Refresh credentials/env each call (tests mutate env vars)
         self.api_key = self.api_key or os.getenv("ANGELONE_API_KEY")
         self.client_id = self.client_id or os.getenv("ANGELONE_CLIENT_ID")
@@ -138,35 +163,42 @@ class AngelOneBroker(Broker):
             self._connection = self.smart_api_cls(api_key=self.api_key)  # type: ignore
         except Exception as exc:
             raise AuthenticationError(f"Connection init failed: {exc}")
-        password_abandoned = False
-        if self.client_secret:
+        # MPIN-only auth (mandatory). Ignore password / pin.
+        if not self.mpin:
+            raise AuthenticationError("ANGELONE_MPIN required (password & PIN paths disabled)")
+        funcs = [
+            getattr(self._connection, n, None) for n in (
+                "generateSessionByMpin", "loginWithMpin", "generateTokenByMPIN"
+            )
+        ]
+        mpin_method = next((f for f in funcs if callable(f)), None)
+        if mpin_method:
             try:
-                self._login_with_password(otp_value)
-                logger.info("AngelOne authentication successful (%s)", "TOTP+password" if otp_value else "password")
+                session = mpin_method(self.client_id, self.mpin, otp_value or "")  # type: ignore
+                self._set_tokens_from_response(session)
+                logger.info("AngelOne authentication successful (%s)", "MPIN+TOTP" if otp_value else "MPIN")
                 return
-            except AuthenticationError as exc:
-                if "AB7001" in str(exc):
-                    password_abandoned = True
-                    if self.mpin:
-                        logger.warning("Password login deprecated (AB7001); attempting MPIN")
-                else:
-                    # Only rethrow if no MPIN fallback available
-                    if not self.mpin:
-                        raise
-        # MPIN path if provided AND (password absent or deprecated)
-        if self.mpin and (password_abandoned or not self.client_secret):
-            self._login_with_mpin(otp_value)
-            logger.info("AngelOne authentication successful (%s)", "MPIN+TOTP" if otp_value else "MPIN")
-            return
-        # PIN fallback if present
+            except Exception as exc:  # pragma: no cover
+                logger.warning("Direct MPIN method failed (%s); attempting injection fallback", exc)
+        # Injection fallback: treat MPIN as password in generateSession
+        try:
+            # Save original secret for completeness but not used
+            orig = self.client_secret
+            self.client_secret = self.mpin
+            self._login_with_password(otp_value)
+            logger.info("AngelOne authentication successful (MPIN-injection%s)", "+TOTP" if otp_value else "")
+        finally:
+            self.client_secret = orig  # type: ignore
+        return
+        # PIN fallback
         if self.pin:
             try:
                 self._login_with_password(otp_value if otp_value else self.pin)
                 logger.info("AngelOne authentication successful (PIN path)")
                 return
             except AuthenticationError as exc:
-                raise AuthenticationError(f"PIN authentication failed: {exc}")
-        raise AuthenticationError("No viable authentication method (need MPIN, client_secret, or PIN)")
+                logger.warning("PIN authentication failed: %s", exc)
+        raise AuthenticationError("No viable authentication method (MPIN preferred; provide ANGELONE_MPIN or fallback credentials)")
 
     def shutdown(self) -> None:  # pragma: no cover
         self._authenticated = False
@@ -219,18 +251,94 @@ class AngelOneBroker(Broker):
         self._ensure_session()
         if not self._connection:
             return []
+        now = datetime.now(timezone.utc)
+        # Cooldown handling after previous rate-limit
+        if self._rate_limit_cooldown_until and now < self._rate_limit_cooldown_until:
+            logger.debug("Historical fetch skipped (cooldown %.2fs remaining)", (self._rate_limit_cooldown_until - now).total_seconds())
+            # Try cached data if present
+            key = (symbol.upper(), interval)
+            cached = self._hist_cache.get(key)
+            if cached and (now - cached[0]).total_seconds() < 60:
+                return cached[1][-limit:]
+            return []
+        # Global per-minute budget (prevent needless server rate-limit)
+        max_calls_per_min = int(os.getenv("ANGELONE_MAX_HIST_CALLS_PER_MIN", "30"))
+        if max_calls_per_min > 0:
+            with self._hist_rate_lock:
+                # Drop entries older than 60s
+                while self._hist_call_times and (now - self._hist_call_times[0]).total_seconds() > 60:
+                    self._hist_call_times.popleft()
+                if len(self._hist_call_times) >= max_calls_per_min:
+                    reset_in = 60 - (now - self._hist_call_times[0]).total_seconds()
+                    logger.debug(
+                        "Historical fetch suppressed (budget) symbol=%s interval=%s remaining_calls=0 reset_in=%.1fs", 
+                        symbol, interval, reset_in
+                    )
+                    # Use cache if fresh
+                    key = (symbol.upper(), interval)
+                    cached = self._hist_cache.get(key)
+                    if cached and (now - cached[0]).total_seconds() < 60:
+                        return cached[1][-limit:]
+                    # Optional: set a soft cooldown to avoid tight loops until reset
+                    self._rate_limit_cooldown_until = now + timedelta(seconds=min(reset_in, 5))
+                    return []
+        # Minute bucket cache (avoids multiple requests inside same minute per symbol+interval)
+        key = (symbol.upper(), interval)
+        minute_bucket = now.replace(second=0, microsecond=0)
+        cached = self._hist_cache.get(key)
+        if cached and cached[0] == minute_bucket:
+            return cached[1][-limit:]
+        # Enforce minimal spacing between API calls
+        min_gap_ms = int(os.getenv("ANGELONE_HIST_MIN_INTERVAL_MS", "400"))
+        if self._last_hist_call:
+            elapsed_ms = (now - self._last_hist_call).total_seconds() * 1000
+            if elapsed_ms < min_gap_ms:
+                sleep_s = (min_gap_ms - elapsed_ms) / 1000.0
+                # Small jitter to desynchronize burst patterns
+                sleep_s += random.uniform(0, 0.05)
+                time.sleep(sleep_s)
         try:
             end = datetime.now(timezone.utc)
             # Basic heuristic for start time
             start = end - timedelta(minutes=limit * (int(interval[:-1]) if interval[:-1].isdigit() else 5))
-            raw = self._api_call(
-                getattr(self._connection, "getCandleData"),  # type: ignore[attr-defined]
-                token=token,
-                interval=resolved,
-                fromdate=start.strftime("%Y-%m-%d %H:%M"),
-                todate=end.strftime("%Y-%m-%d %H:%M"),
-            )
-            data = raw.get("data") if isinstance(raw, dict) else []  # type: ignore
+            # SmartApi expects a single dict param: {exchange, symboltoken, interval, fromdate, todate}
+            exchange = os.getenv("ANGELONE_EXCHANGE", "NSE")
+            params = {
+                "exchange": exchange,
+                "symboltoken": token,
+                "interval": resolved,
+                "fromdate": start.strftime("%Y-%m-%d %H:%M"),
+                "todate": end.strftime("%Y-%m-%d %H:%M"),
+            }
+            get_candles = getattr(self._connection, "getCandleData", None)
+            if not callable(get_candles):
+                logger.warning("getCandleData method missing on SmartApi connection")
+                return []
+            raw = self._api_call(get_candles, params)  # type: ignore[attr-defined]
+            self._last_hist_call = datetime.now(timezone.utc)
+            # Record budget usage
+            with self._hist_rate_lock:
+                self._hist_call_times.append(self._last_hist_call)
+            # Handle structured error (e.g., AB1004) without triggering retries
+            if isinstance(raw, dict) and raw.get("status") is False:
+                err_code = raw.get("errorcode") or "?"
+                err_msg = raw.get("message") or "unknown"
+                if err_code == "AB1004":
+                    cooldown = float(os.getenv("ANGELONE_AB1004_COOLDOWN_SEC", "5"))
+                    self._rate_limit_cooldown_until = datetime.now(timezone.utc) + timedelta(seconds=cooldown)
+                    logger.warning(
+                        "Historical service transient error AB1004; cooldown %.1fs (symbol=%s interval=%s msg=%s)",
+                        cooldown, symbol, interval, err_msg,
+                    )
+                    self._hist_cache[key] = (minute_bucket, [])
+                    return []
+                logger.warning(
+                    "Historical fetch failed (errorcode=%s symbol=%s interval=%s msg=%s)",
+                    err_code, symbol, interval, err_msg,
+                )
+                self._hist_cache[key] = (minute_bucket, [])
+                return []
+            data = raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), list) else []  # type: ignore
             candles: List[Candle] = []
             for r in data[-limit:]:
                 try:
@@ -247,7 +355,22 @@ class AngelOneBroker(Broker):
                 except Exception as parse_exc:  # pragma: no cover
                     logger.debug("Malformed candle row skipped %s: %s", r, parse_exc)
             candles.sort(key=lambda c: c.timestamp)
+            # Update cache
+            self._hist_cache[key] = (minute_bucket, candles)
             return candles
+        except RateLimitError:  # type: ignore
+            # Set cooldown; escalate if repeated quickly
+            base_cd = float(os.getenv("ANGELONE_RATE_LIMIT_COOLDOWN_SEC", "3"))
+            # If already had a recent cooldown end within last 30s, increase
+            if self._rate_limit_cooldown_until and (now - (self._rate_limit_cooldown_until - timedelta(seconds=base_cd))) < timedelta(seconds=30):
+                base_cd = min(base_cd * 2, 30.0)
+            self._rate_limit_cooldown_until = datetime.now(timezone.utc) + timedelta(seconds=base_cd)
+            logger.warning("Applied rate-limit cooldown %.1fs", base_cd)
+            # Return cached if available
+            cached = self._hist_cache.get(key)
+            if cached:
+                return cached[1][-limit:]
+            return []
         except Exception as exc:  # pragma: no cover
             if self.simulation:
                 logger.warning("fetch_candles error (sim fallback) %s: %s", symbol, exc)
@@ -358,18 +481,50 @@ class AngelOneBroker(Broker):
             return
         try:
             session = self._connection.generateSession(self.client_id, self.client_secret)  # type: ignore[attr-defined]
-            self._access_token = session.get("access_token")  # type: ignore[index]
-            self._refresh_token = session.get("refresh_token")  # type: ignore[index]
+            self._set_tokens_from_response(session)
+            # Extend expiry (refresh grants ~1 day); keep conservative 23h
             self._token_expiry = datetime.now(timezone.utc) + timedelta(hours=23)
             logger.info("AngelOne token refreshed")
         except Exception as exc:  # pragma: no cover
             logger.warning("Token refresh failed: %s", exc)
     # --- Auth helpers -------------------------------------------------
     def _set_tokens_from_response(self, resp: dict) -> None:
-        self._access_token = resp.get("access_token")
-        self._refresh_token = resp.get("refresh_token")
-        if not self._access_token:
+        """Normalize SmartApi session response variants.
+
+        Observed shapes:
+        1) {"access_token": "...", "refresh_token": "..."}
+        2) {"data": {"jwtToken": "...", "refreshToken": "..."}, "status": True}
+        3) {"data": {"access_token": "...", "refresh_token": "..."}}
+        4) Nested keys with camelCase (accessToken / refreshToken)
+        """
+        if not isinstance(resp, dict):  # pragma: no cover
+            raise AuthenticationError("Session response not a dict")
+
+        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+
+        def _pick(d: dict, *names: str) -> Optional[str]:
+            for n in names:
+                val = d.get(n)
+                if val:
+                    return val
+            return None
+
+        access = _pick(resp, "access_token", "accessToken") or _pick(data, "access_token", "accessToken", "jwtToken", "token")
+        refresh = _pick(resp, "refresh_token", "refreshToken") or _pick(data, "refresh_token", "refreshToken", "REFRESH-TOKEN")
+
+        # Some SDK versions return status False + errorcode on failure
+        if not access:
+            status_flag = resp.get("status")
+            if status_flag is False:
+                err = resp.get("errorcode") or resp.get("message") or "unknown"
+                raise AuthenticationError(f"Auth rejected ({err})")
+            # Log keys for diagnostics
+            logger.debug("Auth response keys (top=%s data=%s)", list(resp.keys()), list(data.keys()) if data else [])
             raise AuthenticationError("No access_token in response")
+
+        self._access_token = access
+        self._refresh_token = refresh
+        # Heuristic expiry: if direct jwtToken used treat as 50m (legacy), else leave existing
         self._token_expiry = datetime.now(timezone.utc) + timedelta(minutes=50)
         self._authenticated = True
 
@@ -522,7 +677,14 @@ class AngelOneBroker(Broker):
 
     @_retry()
     def _api_call(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        return func(*args, **kwargs)
+        try:
+            return func(*args, **kwargs)
+        except Exception as exc:  # pragma: no cover
+            msg = str(exc)
+            if "Access denied" in msg and "exceeding access rate" in msg:
+                logger.warning("Rate limit exceeded response received: %s", msg)
+                raise RateLimitError("Rate limit exceeded") from exc
+            raise
 
     def _maybe_warn_live(self) -> None:  # pragma: no cover - orchestrator handles banner; helper available
         if not self.simulation:

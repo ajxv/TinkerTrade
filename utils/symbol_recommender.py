@@ -81,9 +81,11 @@ def build_recommendations(settings, broker, strategy, candidates: List[str]) -> 
     base_scores = diag.get('scores', {}) if isinstance(diag, dict) else {}
 
     recs: List[Recommendation] = []
+    skipped_no_candle = 0
     for sym in candidates:
         candle = _fetch_last_candle(broker, sym, settings.candle_interval)
         if not candle:
+            skipped_no_candle += 1
             continue
         close = candle.close
         volume = candle.volume or 0
@@ -138,6 +140,12 @@ def build_recommendations(settings, broker, strategy, candidates: List[str]) -> 
         )
     # Sort by composite descending
     recs.sort(key=lambda r: r.composite_score, reverse=True)
+    if not recs and candidates:
+        import logging
+        logging.getLogger("tinkertrade.recommender").warning(
+            "No recommendations produced (candles missing? broker.simulation=%s data_only=%s)",
+            getattr(broker, 'simulation', None), getattr(settings, 'data_only', None)
+        )
     return recs, diag
 
 

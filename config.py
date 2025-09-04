@@ -66,6 +66,8 @@ class Settings:
 
     # Execution / mode
     simulation: bool = _parse_bool(os.getenv("SIMULATION"), True)
+    # Data-only mode (fetch market data, build reports, NO order placement)
+    data_only: bool = _parse_bool(os.getenv("DATA_ONLY"), False)
 
     # Market data / symbols
     symbols_source: str = os.getenv("SYMBOLS_SOURCE", "nifty50")
@@ -140,6 +142,7 @@ class Settings:
             "broker_name": self.broker_name,
             "strategy_name": self.strategy_name,
             "simulation": self.simulation,
+            "data_only": self.data_only,
             "symbols_source": self.symbols_source,
             "candle_interval": self.candle_interval,
             "candle_limit": self.candle_limit,
@@ -225,6 +228,7 @@ def _build_settings_from_env() -> Settings:
         broker_name=os.getenv("BROKER", "angelone"),
         strategy_name=os.getenv("STRATEGY", "macd"),
         simulation=_parse_bool(os.getenv("SIMULATION"), True),
+    data_only=_parse_bool(os.getenv("DATA_ONLY"), False),
         symbols_source=os.getenv("SYMBOLS_SOURCE", "nifty50"),
         candle_interval=os.getenv("CANDLE_INTERVAL", "5m"),
         candle_limit=_parse_int(os.getenv("CANDLE_LIMIT"), 150),

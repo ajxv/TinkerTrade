@@ -41,6 +41,7 @@ def parse_cli_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     sim_group = parser.add_mutually_exclusive_group()
     sim_group.add_argument("--simulation", dest="simulation", action="store_true", help="Force simulation mode (default)")
     sim_group.add_argument("--live", dest="live", action="store_true", help="Disable simulation mode (LIVE - unsafe early phase)")
+    parser.add_argument("--data-only", action="store_true", help="Fetch data / build reports only (no orders even if signals)")
     parser.add_argument("--symbols-source", dest="symbols_source", help="Symbols source: nifty50|broker|custom")
     parser.add_argument("--interval", dest="candle_interval", help="Candle interval (e.g. 5m, 15m, 1h)")
     parser.add_argument("--limit", dest="candle_limit", type=int, help="Number of candles to fetch (must be >50)")
@@ -69,6 +70,9 @@ def parse_cli_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--symbol-report-path", type=str, help="Path to write symbol recommendation report CSV")
     parser.add_argument("--symbol-report-top", type=int, help="Limit top N rows in symbol recommendation report")
     parser.add_argument("--run-after-report", action="store_true", help="After generating report continue normal run")
+    # Logging overrides
+    parser.add_argument("--log-level", dest="log_level", choices=["DEBUG","INFO","WARNING","ERROR","CRITICAL"], help="Override log level")
+    parser.add_argument("--log-format", dest="log_format", choices=["text","json"], help="Override log format (text|json)")
     return parser.parse_args(argv)
 
 
@@ -81,6 +85,8 @@ def apply_cli_overrides(base: Settings, args: argparse.Namespace) -> Settings:
         "symbols_source",
         "candle_interval",
     "order_product",
+    "log_level",
+    "log_format",
     ]:
         val = getattr(args, field, None)
         if val:
@@ -94,6 +100,9 @@ def apply_cli_overrides(base: Settings, args: argparse.Namespace) -> Settings:
         updates["simulation"] = False
     elif getattr(args, "simulation", False):  # explicit flag reasserts True
         updates["simulation"] = True
+    # Data-only suppresses order placement irrespective of simulation/live
+    if getattr(args, "data_only", False):
+        updates["data_only"] = True
     # Auto selection overrides
     if getattr(args, "auto_select_symbol", False):
         updates["auto_select_symbol"] = True
@@ -243,7 +252,7 @@ def run_once(settings: Settings, broker, strategy, guard: ExecutionGuard, trade_
             else:
                 signal_side = strategy.generate_signal(candles)  # type: ignore[arg-type]
             log.info("Symbol=%s signal=%s close=%.4f", sym, signal_side, candles[-1].close)
-            if signal_side in ("buy", "sell"):
+            if signal_side in ("buy", "sell") and not getattr(settings, 'data_only', False):
                 bar_ts = candles[-1].timestamp
                 if guard.allow(signal_side, sym, bar_ts):
                     order_req = OrderRequest(symbol=sym, side=signal_side, quantity=quantity, order_type="market", product=product, role='entry')
@@ -294,6 +303,9 @@ def main() -> None:
     setup_logging(env_settings.log_level, env_settings.log_format)
     args = parse_cli_args()
     settings = apply_cli_overrides(env_settings, args)
+    # Reconfigure logging if CLI changed level/format
+    if (settings.log_level != env_settings.log_level) or (settings.log_format != env_settings.log_format):
+        setup_logging(settings.log_level, settings.log_format)
 
     if not settings.simulation:
         logging.getLogger("tinkertrade.main").warning(
@@ -303,14 +315,22 @@ def main() -> None:
     # Load components
     try:
         broker = load_broker(settings.broker_name)
+        # Force broker.simulation attribute to reflect settings (loader cannot pass args yet)
+        if hasattr(broker, 'simulation') and getattr(broker, 'simulation') != settings.simulation:
+            old = getattr(broker, 'simulation')
+            setattr(broker, 'simulation', settings.simulation)
+            log.debug("Broker simulation flag adjusted: %s -> %s", old, settings.simulation)
         strat_params = settings.parse_strategy_params()
+        # Inject capital into strategy params if strategy expects it and not provided
+        if 'capital' not in strat_params and getattr(settings, 'capital', None) is not None:
+            strat_params['capital'] = settings.capital
         strategy = load_strategy(settings.strategy_name, params=strat_params)
     except Exception as exc:  # Global init failure is critical
         log.critical("Failed to initialize components: %s", exc, exc_info=True)
         return
 
     log.info(
-        "Initialized broker=%s strategy=%s simulation=%s params=%s", broker.name(), strategy.name, settings.simulation, settings.parse_strategy_params()
+        "Initialized broker=%s strategy=%s simulation=%s data_only=%s params=%s", broker.name(), strategy.name, settings.simulation, getattr(settings,'data_only', False), strategy.__dict__.get('params', settings.parse_strategy_params())
     )
 
     # Authenticate broker

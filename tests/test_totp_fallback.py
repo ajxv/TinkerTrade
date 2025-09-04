@@ -6,14 +6,13 @@ from brokers.angelone import AngelOneBroker, AuthenticationError
 class DummySmart:
     def __init__(self, api_key: str):
         self.api_key = api_key
-        self.calls = []
-    def generateSession(self, client_id, client_secret, otp=None):  # type: ignore
-        self.calls.append((client_id, client_secret, otp))
-        # mimic response
+        self.mpin_calls = []
+    def generateSessionByMpin(self, client_id, mpin, otp=None):  # type: ignore
+        self.mpin_calls.append((client_id, mpin, otp))
         return {"access_token": "tok", "refresh_token": "rtok"}
 
 
-def test_totp_used(monkeypatch):
+def test_totp_used_with_mpin(monkeypatch):
     # Provide fake pyotp
     class DummyTOTP:
         def __init__(self, secret):
@@ -25,25 +24,25 @@ def test_totp_used(monkeypatch):
     monkeypatch.setattr(mod, 'pyotp', dummy_pyotp, raising=True)
     monkeypatch.setenv("ANGELONE_API_KEY", "k")
     monkeypatch.setenv("ANGELONE_CLIENT_ID", "cid")
-    monkeypatch.setenv("ANGELONE_CLIENT_SECRET", "csec")
-    monkeypatch.setenv("ANGELONE_PIN", "1111")  # should be ignored
+    monkeypatch.setenv("ANGELONE_CLIENT_SECRET", "csec")  # ignored
+    monkeypatch.setenv("ANGELONE_MPIN", "777777")
     monkeypatch.setenv("ANGELONE_TOTP_SECRET", "BASE32SECRET")
     broker = AngelOneBroker(smart_api_cls=DummySmart, simulation=False)
     broker.authenticate()
     assert broker._authenticated
-    assert broker._connection.calls[0][2] == "123456"  # otp param
+    assert broker._connection.mpin_calls[0][2] == "123456"  # otp param
 
 
-def test_pin_fallback(monkeypatch):
+def test_pin_only_rejected(monkeypatch):
     monkeypatch.delenv("ANGELONE_TOTP_SECRET", raising=False)
-    monkeypatch.delenv("ANGELONE_CLIENT_SECRET", raising=False)  # force PIN path (no password creds)
-    monkeypatch.delenv("ANGELONE_MPIN", raising=False)  # ensure MPIN not set so PIN path used
+    monkeypatch.delenv("ANGELONE_CLIENT_SECRET", raising=False)
+    monkeypatch.delenv("ANGELONE_MPIN", raising=False)
     monkeypatch.setenv("ANGELONE_API_KEY", "k")
     monkeypatch.setenv("ANGELONE_CLIENT_ID", "cid")
     monkeypatch.setenv("ANGELONE_PIN", "2222")
     broker = AngelOneBroker(smart_api_cls=DummySmart, simulation=False)
-    broker.authenticate()
-    assert broker._connection.calls[0][2] == "2222"
+    with pytest.raises(AuthenticationError):
+        broker.authenticate()
 
 
 def test_totp_secret_without_pyotp(monkeypatch):
